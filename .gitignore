@@ -1,0 +1,8 @@
+target/
+.superpowers/
+# Internal design notes and plans; kept local, not published.
+docs/superpowers/
+# Captures can hold subscriber data; never commit them.
+*.pcap
+*.pcapng
+*.cap
