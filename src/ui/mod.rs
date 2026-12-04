@@ -364,8 +364,11 @@ mod tests {
 
         app.handle_key(KeyEvent::from(KeyCode::Enter));
         let flow = lines(&render_sized(&app, 160, 30));
-        let invite = flow.iter().find(|l| l.contains("01:00:01.000")).unwrap();
-        let busy = flow.iter().find(|l| l.contains("01:00:01.500")).unwrap();
+        let row_at = |ts| {
+            let shown = crate::app::local_time(ts);
+            flow.iter().find(|l| l.contains(&shown)).unwrap()
+        };
+        let (invite, busy) = (row_at(1.0), row_at(1.5));
         assert_eq!(
             lane_columns(busy),
             lane_columns(invite),

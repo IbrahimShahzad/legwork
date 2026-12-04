@@ -5507,7 +5507,7 @@ fn header_uri(value: &str) -> String {
 }
 
 /// `HH:MM:SS.mmm` in local time for a capture timestamp in epoch seconds.
-fn local_time(ts: f64) -> String {
+pub(crate) fn local_time(ts: f64) -> String {
     let secs = ts.floor();
     let nanos = ((ts - secs) * 1e9).round().clamp(0.0, 999_999_999.0) as u32;
     DateTime::from_timestamp(secs as i64, nanos)
