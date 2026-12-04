@@ -17,6 +17,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::annotations::{self, AnnotationForm, AnnotationTarget, Annotations, Removed};
 use crate::calls::{capture_hash, links_path, Call, CallsError, Cluster, Links, Store};
+use crate::capture::{decompress_if_needed, DecompressError};
 use crate::diff::{diff_in, DiffError, DiffRow, Scope, Status};
 use crate::filter::{ComponentFilter, Others};
 use crate::fzf::FzfRunner;
@@ -78,6 +79,8 @@ pub enum AppError {
     TooLarge { size: u64 },
     #[error("captures total {size} bytes, the limit is 1 GiB")]
     TooLargeTotal { size: u64 },
+    #[error(transparent)]
+    Decompress(#[from] DecompressError),
     #[error("no capture selected")]
     NoCaptures,
     #[error("{paths} captures but {hashes} expected hashes")]
@@ -1091,7 +1094,8 @@ pub struct App {
     pub recent: Vec<PathBuf>,
     /// One-line message for the status line; cleared on the next key.
     pub status: Option<StatusLine>,
-    /// The folder the Open picker walks first: the start directory.
+    /// The folder the Open picker opens on: the start folder, then the
+    /// folder it was last in.
     pub open_dir: PathBuf,
     /// The open Open picker's state, if any. Kept while the Quit popup
     /// asks, so declining returns to it.
@@ -1221,6 +1225,28 @@ impl App {
         };
         app.show_open_picker();
         app
+    }
+
+    /// Opens a capture named on the command line, as the Open picker does
+    /// for a capture opened in a new tab: after the restored tabs, or in
+    /// the empty first tab when none restored. A restored tab that already
+    /// shows exactly that capture is made active instead. A failure goes to
+    /// the status line and no tab is added.
+    pub fn open_at_start(&mut self, path: &Path) {
+        if let Some(index) = self.tab_showing(path) {
+            self.switch_to(index);
+            return;
+        }
+        self.open_picked_in_new_tab(&[path.to_path_buf()]);
+    }
+
+    /// The tab whose capture is the single file `path`, if one is open.
+    fn tab_showing(&self, path: &Path) -> Option<usize> {
+        let wanted = std::path::absolute(path).ok()?;
+        self.tabs.iter().position(|tab| {
+            tab.session()
+                .is_some_and(|s| matches!(s.paths.as_slice(), [only] if *only == wanted))
+        })
     }
 
     /// Puts the greeting in front of the tabs, as at start, closing the
@@ -2896,16 +2922,14 @@ impl App {
             self.popup = Popup::None;
             return Action::Continue;
         };
-        match picker.key(key, fzf) {
+        let outcome = picker.key(key, fzf);
+        self.open_dir = picker.dir.clone();
+        match outcome {
             PickerOutcome::Stay => {}
             PickerOutcome::Close if self.tab().session_ref().is_none() => self.show_quit(),
             PickerOutcome::Close => self.close_open_picker(),
             PickerOutcome::Open(paths) => self.open_picked(&paths),
             PickerOutcome::OpenInNewTab(paths) => self.open_picked_in_new_tab(&paths),
-            PickerOutcome::Unsupported(path) => self.set_error(format!(
-                "{}: gzip captures are not supported, gunzip it first",
-                path.display()
-            )),
             PickerOutcome::RunFzf(candidates) => return Action::RunFzf(candidates),
         }
         Action::Continue
@@ -3111,9 +3135,10 @@ impl App {
     }
 
     /// Runs fzf through `runner` on `candidates` (from
-    /// [`Action::RunFzf`]) and selects what it printed in the Open picker.
-    /// Nothing picked, or fzf missing, keeps the picker as it was without a
-    /// message; any other failure goes to the status.
+    /// [`Action::RunFzf`]), picks what it printed in the Open picker and
+    /// opens it like enter: one capture directly, several through the Merge
+    /// popup. Nothing picked, or fzf missing, keeps the picker as it was
+    /// without a message; any other failure goes to the status.
     pub fn run_fzf(&mut self, candidates: &[String], runner: &mut dyn FzfRunner) {
         let picked = match runner.run(candidates) {
             Ok(picked) => picked,
@@ -3123,9 +3148,14 @@ impl App {
                 return;
             }
         };
-        if let Some(picker) = self.open_picker.as_mut() {
-            picker.select_labels(&picked);
+        let Some(picker) = self.open_picker.as_mut() else {
+            return;
+        };
+        if picker.select_labels(&picked) == 0 {
+            return;
         }
+        let paths = picker.picked.clone();
+        self.open_picked(&paths);
     }
 
     /// Keys of the Call List, or of its filter while one is being typed.
@@ -5250,6 +5280,9 @@ fn read_all_capped(paths: &[PathBuf]) -> Result<Vec<Vec<u8>>, AppError> {
     for path in paths {
         let bytes = read_capped(path, budget).map_err(|e| match e {
             AppError::Io(e) => AppError::Io(named(path, e)),
+            AppError::Decompress(e) if paths.len() > 1 => {
+                AppError::Io(named(path, io::Error::new(io::ErrorKind::InvalidData, e)))
+            }
             AppError::TooLarge { size } => too_large(paths, MAX_CAPTURE_BYTES - budget + size),
             other => other,
         })?;
@@ -5268,7 +5301,8 @@ fn too_large(paths: &[PathBuf], size: u64) -> AppError {
     }
 }
 
-/// Reads a file, refusing anything over `limit` bytes.
+/// Reads a file, refusing anything over `limit` bytes. A gzip or zstd file
+/// is unpacked, and its unpacked size is held to `limit` too.
 fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, AppError> {
     let file = fs::File::open(path)?;
     let size = file.metadata()?.len();
@@ -5281,7 +5315,7 @@ fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, AppError> {
     if read > limit {
         return Err(AppError::TooLarge { size: read });
     }
-    Ok(data)
+    Ok(decompress_if_needed(data, limit)?)
 }
 
 /// Reads `recent.json`; a missing or unreadable file gives an empty list.
@@ -6011,8 +6045,8 @@ mod tests {
         assert!(app.recent.is_empty());
         assert_eq!(app.open_dir, env.caps.path());
         let picker = app.open_picker.as_ref().unwrap();
-        assert_eq!(picker.root, env.caps.path());
-        assert_eq!(picker.candidates.len(), 1);
+        assert_eq!(picker.dir, env.caps.path());
+        assert_eq!(picker.entries.len(), 2);
         assert!(!app.fzf_available);
         assert_eq!(app.settings, DecodeSettings::default());
     }
@@ -6094,7 +6128,7 @@ mod tests {
         assert_eq!(app.popup, Popup::Open);
         assert!(app.merge_form.is_none());
         assert!(app.tab().session_ref().is_none());
-        assert_eq!(app.open_picker.as_ref().unwrap().selected.len(), 2);
+        assert_eq!(app.open_picker.as_ref().unwrap().picked.len(), 2);
     }
 
     #[test]
@@ -6147,15 +6181,15 @@ mod tests {
     }
 
     #[test]
-    fn gzip_capture_is_refused_with_an_error() {
+    fn gzip_capture_in_the_picker_opens() {
         let env = Env::new();
-        std::fs::write(env.caps.path().join("old.pcap.gz"), b"x").unwrap();
+        let bytes = pcap_bytes(LINKTYPE_ETHERNET, &sample_packets(5060));
+        write_capture(&env, "old.pcap.gz", &gzip(&bytes));
         let mut app = env.starting_app();
         press(&mut app, KeyCode::Enter);
-        assert_eq!(app.popup, Popup::Open);
-        let status = app.status.as_ref().unwrap();
-        assert_eq!(status.kind, StatusKind::Error);
-        assert!(status.text.contains("not supported"), "{}", status.text);
+        assert_ne!(app.popup, Popup::Open, "{:?}", app.status);
+        assert_eq!(app.tab().capture_name(), "old.pcap.gz");
+        assert!(app.tab().session_ref().is_some());
     }
 
     #[test]
@@ -6191,13 +6225,55 @@ mod tests {
             Ok(vec!["b.pcap".to_string(), "a.pcap".to_string()])
         };
         app.run_fzf(&candidates, &mut fake);
-        assert_eq!(app.popup, Popup::Open);
-        assert_eq!(app.status, None);
-        assert_eq!(app.open_picker.as_ref().unwrap().selected.len(), 2);
-        press(&mut app, KeyCode::Enter);
         assert_eq!(app.popup, Popup::Merge);
+        assert_eq!(app.status, None);
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.tab().session().unwrap().paths, vec![b, a]);
+    }
+
+    /// An app on `caps` with run1/a.pcap and run2/b.pcap, fzf installed,
+    /// after `ctrl-f` handed fzf the captures and fzf printed `printed`.
+    fn after_fzf_in_run_folders(env: &Env, printed: &[&str]) -> App {
+        for folder in ["run1", "run2"] {
+            std::fs::create_dir(env.caps.path().join(folder)).unwrap();
+        }
+        env.capture("run1/a.pcap", 5060);
+        env.capture("run2/b.pcap", 5070);
+        let mut app = env.starting_app();
+        app.fzf_available = true;
+        let candidates =
+            match app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)) {
+                Action::RunFzf(c) => c,
+                other => panic!("{other:?}"),
+            };
+        let printed: Vec<String> = printed.iter().map(|p| p.to_string()).collect();
+        let mut fake = |_: &[String]| Ok(printed.clone());
+        app.run_fzf(&candidates, &mut fake);
+        app
+    }
+
+    #[test]
+    fn fzf_picks_open_at_once_even_when_folders_are_listed() {
+        let env = Env::new();
+        let mut app = after_fzf_in_run_folders(&env, &["run1/a.pcap", "run2/b.pcap"]);
+        assert_eq!(app.popup, Popup::Merge);
+        press(&mut app, KeyCode::Enter);
+        let caps = env.caps.path();
+        assert_eq!(
+            app.tab().session().unwrap().paths,
+            vec![caps.join("run1/a.pcap"), caps.join("run2/b.pcap")]
+        );
+    }
+
+    #[test]
+    fn one_fzf_pick_opens_it() {
+        let env = Env::new();
+        let app = after_fzf_in_run_folders(&env, &["run2/b.pcap"]);
+        assert_eq!(app.popup, Popup::None);
+        assert_eq!(
+            app.tab().session().unwrap().paths,
+            vec![env.caps.path().join("run2/b.pcap")]
+        );
     }
 
     #[test]
@@ -6209,7 +6285,7 @@ mod tests {
         app.run_fzf(&candidates, &mut |_: &[String]| Ok(Vec::new()));
         assert_eq!(app.popup, Popup::Open);
         assert_eq!(app.status, None);
-        assert!(app.open_picker.as_ref().unwrap().selected.is_empty());
+        assert!(app.open_picker.as_ref().unwrap().picked.is_empty());
         app.run_fzf(&candidates, &mut |_: &[String]| {
             Err(io::Error::from(io::ErrorKind::NotFound))
         });
@@ -6685,6 +6761,142 @@ mod tests {
         assert_eq!(session.report.as_ref().unwrap().per_source, vec![6, 1]);
         let sources: BTreeSet<u16> = session.store.messages().iter().map(|m| m.source).collect();
         assert_eq!(sources, BTreeSet::from([0, 1]));
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn zstd(data: &[u8]) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
+    fn sample_pcap() -> Vec<u8> {
+        pcap_bytes(LINKTYPE_ETHERNET, &sample_packets(5060))
+    }
+
+    #[test]
+    fn gzip_and_zstd_captures_open_like_plain_ones() {
+        let env = Env::new();
+        let plain = write_capture(&env, "p.pcap", &sample_pcap());
+        let gz = write_capture(&env, "g.pcap.gz", &gzip(&sample_pcap()));
+        let zst = write_capture(&env, "z.pcap.zst", &zstd(&sample_pcap()));
+        let mut want = env.app();
+        want.open_capture(&plain).unwrap();
+        let want = want.tab().session().unwrap().stats.messages;
+        for path in [gz, zst] {
+            let mut app = env.app();
+            app.open_capture(&path).unwrap();
+            assert_eq!(app.tab().session().unwrap().stats.messages, want);
+        }
+    }
+
+    #[test]
+    fn a_gz_named_file_that_is_not_compressed_opens_as_plain() {
+        let env = Env::new();
+        let path = write_capture(&env, "liar.pcap.gz", &sample_pcap());
+        let mut app = env.app();
+        app.open_capture(&path).unwrap();
+        assert!(app.tab().session().unwrap().stats.messages > 0);
+    }
+
+    #[test]
+    fn a_compressed_file_without_a_compressed_name_is_unpacked() {
+        let env = Env::new();
+        let path = write_capture(&env, "call.pcap", &gzip(&sample_pcap()));
+        let mut app = env.app();
+        app.open_capture(&path).unwrap();
+        assert!(app.tab().session().unwrap().stats.messages > 0);
+    }
+
+    #[test]
+    fn a_capture_and_its_compressed_copy_share_one_identity() {
+        let env = Env::new();
+        let plain = write_capture(&env, "p.pcap", &sample_pcap());
+        let gz = write_capture(&env, "g.pcap.gz", &gzip(&sample_pcap()));
+        let zst = write_capture(&env, "z.pcap.zst", &zstd(&sample_pcap()));
+        let hash_of = |path: &Path| {
+            let mut app = env.app();
+            app.open_capture(path).unwrap();
+            let hash = app.tab().session().unwrap().hash.clone();
+            hash
+        };
+        let want = hash_of(&plain);
+        assert_eq!(want, file_hash(&plain));
+        assert_eq!(hash_of(&gz), want);
+        assert_eq!(hash_of(&zst), want);
+    }
+
+    #[test]
+    fn a_compressed_capture_can_be_merged_with_a_plain_one() {
+        let env = Env::new();
+        let (a, b) = two_captures(&env);
+        let a_gz = write_capture(&env, "a.pcap.gz", &gzip(&std::fs::read(&a).unwrap()));
+        let b_zst = write_capture(&env, "b.pcapng.zst", &zstd(&std::fs::read(&b).unwrap()));
+        let mut plain = env.app();
+        plain
+            .open_captures(&[a, b], MergeOptions::default())
+            .unwrap();
+        let mut packed = env.app();
+        packed
+            .open_captures(&[a_gz, b_zst], MergeOptions::default())
+            .unwrap();
+        let (plain, packed) = (
+            plain.tab().session().unwrap(),
+            packed.tab().session().unwrap(),
+        );
+        assert_eq!(packed.stats.messages, plain.stats.messages);
+        assert_eq!(packed.hash, plain.hash);
+    }
+
+    #[test]
+    fn a_corrupt_compressed_capture_names_its_file_once() {
+        let env = Env::new();
+        let mut packed = gzip(&sample_pcap());
+        packed.truncate(packed.len() / 2);
+        write_capture(&env, "cut.pcap.gz", &packed);
+        let mut app = env.starting_app();
+        press(&mut app, KeyCode::Enter);
+        let status = app.status.as_ref().unwrap();
+        assert_eq!(status.kind, StatusKind::Error);
+        assert_eq!(
+            status.text.matches("cut.pcap.gz").count(),
+            1,
+            "{}",
+            status.text
+        );
+        assert!(status.text.contains("corrupt gzip data"), "{}", status.text);
+        assert!(app.tab().session_ref().is_none());
+    }
+
+    #[test]
+    fn a_corrupt_compressed_capture_in_a_merge_names_the_file() {
+        let env = Env::new();
+        let (a, _) = two_captures(&env);
+        let bad = write_capture(&env, "bad.pcap.zst", &[0x28, 0xb5, 0x2f, 0xfd, 1]);
+        let mut app = env.app();
+        let err = app
+            .open_captures(&[a, bad], MergeOptions::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("bad.pcap.zst"), "{err}");
+    }
+
+    #[test]
+    fn unpacked_size_is_held_to_the_read_limit() {
+        let env = Env::new();
+        let raw = sample_pcap();
+        let path = write_capture(&env, "tiny.pcap.gz", &gzip(&raw));
+        let limit = raw.len() as u64 - 1;
+        let err = read_capped(&path, limit).unwrap_err();
+        assert!(
+            matches!(err, AppError::Decompress(DecompressError::TooLarge { .. })),
+            "{err}"
+        );
+        assert!(err.to_string().contains("limit"), "{err}");
+        assert_eq!(read_capped(&path, raw.len() as u64).unwrap(), raw);
     }
 
     #[test]
@@ -11659,6 +11871,41 @@ mod tests {
     }
 
     #[test]
+    fn the_picker_reopens_in_the_folder_it_was_last_in() {
+        let env = Env::new();
+        env.capture("a.pcap", 5060);
+        std::fs::create_dir(env.caps.path().join("sub")).unwrap();
+        env.capture("sub/b.pcap", 5060);
+        let mut app = env.starting_app();
+        let sub = env.caps.path().join("sub");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.open_picker.as_ref().unwrap().dir, sub);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.popup, Popup::None);
+        press(&mut app, KeyCode::Char('o'));
+        assert_eq!(app.popup, Popup::Open);
+        assert_eq!(app.open_picker.as_ref().unwrap().dir, sub);
+    }
+
+    #[test]
+    fn a_picked_file_deleted_before_enter_keeps_the_picker_and_its_picks() {
+        let env = Env::new();
+        let a = env.capture("a.pcap", 5060);
+        let b = env.capture("b.pcap", 5070);
+        let mut app = env.starting_app();
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.open_picker.as_ref().unwrap().picked, [a, b.clone()]);
+        std::fs::remove_file(&b).unwrap();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.popup, Popup::Open);
+        let status = app.status.as_ref().unwrap();
+        assert_eq!(status.kind, StatusKind::Error);
+        assert!(status.text.contains("b.pcap"), "{}", status.text);
+        assert_eq!(app.open_picker.as_ref().unwrap().picked.len(), 2);
+    }
+
+    #[test]
     fn ctrl_t_in_the_picker_merges_the_selection_into_a_new_tab() {
         let env = Env::new();
         let (mut app, _) = env.opened(5060);
@@ -11667,12 +11914,11 @@ mod tests {
         press(&mut app, KeyCode::Char('o'));
         type_str(&mut app, ".pcap");
         let picker = app.open_picker.as_mut().unwrap();
-        picker.selected = picker
-            .candidates
+        picker.picked = picker
+            .entries
             .iter()
-            .enumerate()
-            .filter(|(_, c)| c.label != "call.pcap")
-            .map(|(i, _)| i)
+            .filter(|e| e.label.ends_with(".pcap") && e.label != "call.pcap")
+            .map(|e| e.path.clone())
             .collect();
         ctrl(&mut app, 't');
         assert_eq!(app.popup, Popup::Merge);
@@ -11876,6 +12122,63 @@ mod tests {
         assert_eq!(app.screen(), Screen::Message);
         assert_eq!(app.popup, Popup::None);
         assert!(app.greeting_elapsed().is_none());
+    }
+
+    #[test]
+    fn a_capture_given_at_start_opens_on_its_call_list() {
+        let env = Env::new();
+        let path = env.capture("call.pcap", 5060);
+        let mut app = restarted(&env);
+        app.open_at_start(&path);
+        assert_eq!(app.open_tab_count(), 1);
+        assert_eq!(app.popup, Popup::None);
+        assert_eq!(app.screen(), Screen::CallList);
+        let session = app.tab().session().unwrap();
+        assert_eq!(session.paths, vec![std::path::absolute(&path).unwrap()]);
+    }
+
+    #[test]
+    fn a_capture_given_at_start_comes_after_the_restored_tabs() {
+        let env = Env::new();
+        let (mut app, _) = env.opened(5060);
+        app.save_tabs();
+        let second = env.capture("second.pcap", 6060);
+        let mut app = restarted(&env);
+        app.open_at_start(&second);
+        assert_eq!(app.open_tab_count(), 2);
+        let session = app.tab().session().unwrap();
+        assert_eq!(session.paths, vec![std::path::absolute(&second).unwrap()]);
+    }
+
+    #[test]
+    fn a_capture_already_open_in_a_restored_tab_is_shown_not_reopened() {
+        let env = Env::new();
+        let (mut app, first) = env.opened(5060);
+        app.save_tabs();
+        let mut app = restarted(&env);
+        let second = env.capture("second.pcap", 6060);
+        app.open_at_start(&second);
+        assert_eq!(app.open_tab_count(), 2);
+        app.open_at_start(&first);
+        assert_eq!(app.open_tab_count(), 2, "no duplicate tab");
+        let session = app.tab().session().unwrap();
+        assert_eq!(session.paths, vec![std::path::absolute(&first).unwrap()]);
+    }
+
+    /// With nothing open, a failed start lands in the Open picker with the
+    /// error on the status line, so the user can pick another file.
+    #[test]
+    fn a_file_that_is_not_a_capture_given_at_start_shows_an_error() {
+        let env = Env::new();
+        let path = env.caps.path().join("notes.txt");
+        std::fs::write(&path, b"not a capture").unwrap();
+        let mut app = restarted(&env);
+        app.open_at_start(&path);
+        assert_eq!(app.open_tab_count(), 0);
+        assert_eq!(app.popup, Popup::Open);
+        let status = app.status.as_ref().unwrap();
+        assert_eq!(status.kind, StatusKind::Error);
+        assert!(status.text.contains("notes.txt"), "{}", status.text);
     }
 
     #[test]

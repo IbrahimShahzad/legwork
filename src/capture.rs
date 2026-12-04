@@ -1,7 +1,12 @@
 //! Reading pcap and pcapng captures and stripping link layers.
 
+use std::io::Read;
+
+use flate2::read::MultiGzDecoder;
 use pcap_parser::traits::PcapNGPacketBlock;
 use pcap_parser::{Block, LegacyPcapSlice, PcapBlockOwned, PcapNGSlice};
+use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+use ruzstd::decoding::StreamingDecoder;
 use thiserror::Error;
 
 /// Link-layer types the decoder understands.
@@ -66,6 +71,128 @@ pub enum CaptureError {
     NotACapture,
     #[error("unsupported link type {0}")]
     UnsupportedLinkType(u32),
+}
+
+/// First bytes of a gzip stream.
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+/// First bytes of a zstd frame.
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+/// Last three bytes of a skippable zstd frame's magic. The first byte is
+/// 0x50 to 0x5f.
+const ZSTD_SKIPPABLE_MAGIC_TAIL: [u8; 3] = [0x2a, 0x4d, 0x18];
+const BYTES_PER_MIB: u64 = 1 << 20;
+const BYTES_PER_GIB: u64 = 1 << 30;
+
+/// Why a compressed capture could not be unpacked.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DecompressError {
+    #[error("corrupt {format} data: {detail}")]
+    Corrupt {
+        format: &'static str,
+        detail: String,
+    },
+    #[error("decompressed capture is larger than the limit of {}", format_limit(*.limit))]
+    TooLarge { limit: u64 },
+}
+
+/// A limit in bytes as "N GiB" or "N MiB" when it is a whole number of
+/// them, else as bytes.
+fn format_limit(limit: u64) -> String {
+    if limit > 0 && limit.is_multiple_of(BYTES_PER_GIB) {
+        return format!("{} GiB", limit / BYTES_PER_GIB);
+    }
+    if limit > 0 && limit.is_multiple_of(BYTES_PER_MIB) {
+        return format!("{} MiB", limit / BYTES_PER_MIB);
+    }
+    format!("{limit} bytes")
+}
+
+/// Unpacks a gzip or zstd file and returns the capture inside. The format
+/// is taken from the magic bytes, never from the file name. Anything else
+/// is returned as it is, for the pcap parser to judge.
+///
+/// Fails with [`DecompressError::TooLarge`] when the unpacked data would
+/// exceed `limit` bytes, and with [`DecompressError::Corrupt`] when the
+/// stream is damaged or cut off.
+pub fn decompress_if_needed(data: Vec<u8>, limit: u64) -> Result<Vec<u8>, DecompressError> {
+    if data.starts_with(&GZIP_MAGIC) {
+        let mut out = Vec::new();
+        read_limited(
+            "gzip",
+            MultiGzDecoder::new(data.as_slice()),
+            limit,
+            &mut out,
+        )?;
+        return Ok(out);
+    }
+    if is_zstd(&data) {
+        return unpack_zstd(&data, limit);
+    }
+    Ok(data)
+}
+
+/// Whether `data` starts with a zstd frame, plain or skippable.
+fn is_zstd(data: &[u8]) -> bool {
+    data.starts_with(&ZSTD_MAGIC) || starts_with_skippable_frame(data)
+}
+
+fn starts_with_skippable_frame(data: &[u8]) -> bool {
+    data.len() >= ZSTD_MAGIC.len()
+        && data[0] & 0xf0 == 0x50
+        && data[1..ZSTD_MAGIC.len()] == ZSTD_SKIPPABLE_MAGIC_TAIL
+}
+
+/// Unpacks every frame of a zstd file, one after another. Tools such as
+/// pzstd write several frames, each after a skippable frame; skippable
+/// frames hold no capture data and are passed over.
+fn unpack_zstd(data: &[u8], limit: u64) -> Result<Vec<u8>, DecompressError> {
+    let mut input = data;
+    let mut out = Vec::new();
+    while !input.is_empty() {
+        match StreamingDecoder::new(&mut input) {
+            Ok(frame) => read_limited("zstd", frame, limit, &mut out)?,
+            Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
+                length,
+                ..
+            })) => input = skip_frame(input, length)?,
+            Err(e) => return Err(corrupt("zstd", e)),
+        }
+    }
+    Ok(out)
+}
+
+/// `input` after the `length` bytes of a skippable frame's body.
+fn skip_frame(input: &[u8], length: u32) -> Result<&[u8], DecompressError> {
+    usize::try_from(length)
+        .ok()
+        .and_then(|length| input.get(length..))
+        .ok_or_else(|| corrupt("zstd", "skippable frame runs past the end of the file"))
+}
+
+/// Reads `source` to its end onto `out`, failing once `out` holds more
+/// than `limit` bytes.
+fn read_limited<R: Read>(
+    format: &'static str,
+    source: R,
+    limit: u64,
+    out: &mut Vec<u8>,
+) -> Result<(), DecompressError> {
+    let room = limit.saturating_sub(out.len() as u64);
+    source
+        .take(room.saturating_add(1))
+        .read_to_end(out)
+        .map_err(|e| corrupt(format, e))?;
+    if out.len() as u64 > limit {
+        return Err(DecompressError::TooLarge { limit });
+    }
+    Ok(())
+}
+
+fn corrupt(format: &'static str, detail: impl std::fmt::Display) -> DecompressError {
+    DecompressError::Corrupt {
+        format,
+        detail: detail.to_string(),
+    }
 }
 
 const DLT_NULL: u32 = 0;
@@ -346,6 +473,180 @@ mod tests {
             assert_eq!(&g.data, data);
             assert_eq!(g.link_type, LinkType::Ethernet);
         }
+    }
+
+    const TEST_LIMIT: u64 = 1 << 20;
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn zstd(data: &[u8]) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
+    #[test]
+    fn gzip_pcap_is_unpacked() {
+        let cap = pcap_bytes(1, &two_frames());
+        let got = decompress_if_needed(gzip(&cap), TEST_LIMIT).unwrap();
+        assert_eq!(got, cap);
+        assert_matches(&read_packets(&got).unwrap(), &two_frames());
+    }
+
+    #[test]
+    fn gzip_pcapng_is_unpacked() {
+        let cap = pcapng_bytes(1, &two_frames());
+        let got = decompress_if_needed(gzip(&cap), TEST_LIMIT).unwrap();
+        assert_matches(&read_packets(&got).unwrap(), &two_frames());
+    }
+
+    #[test]
+    fn zstd_pcap_is_unpacked() {
+        let cap = pcap_bytes(1, &two_frames());
+        let got = decompress_if_needed(zstd(&cap), TEST_LIMIT).unwrap();
+        assert_eq!(got, cap);
+        assert_matches(&read_packets(&got).unwrap(), &two_frames());
+    }
+
+    #[test]
+    fn zstd_pcapng_is_unpacked() {
+        let cap = pcapng_bytes(1, &two_frames());
+        let got = decompress_if_needed(zstd(&cap), TEST_LIMIT).unwrap();
+        assert_matches(&read_packets(&got).unwrap(), &two_frames());
+    }
+
+    #[test]
+    fn concatenated_gzip_members_are_joined() {
+        let mut both = gzip(b"abc");
+        both.extend(gzip(b"def"));
+        assert_eq!(decompress_if_needed(both, TEST_LIMIT).unwrap(), b"abcdef");
+    }
+
+    /// A skippable zstd frame holding `payload`, as pzstd writes before
+    /// each data frame.
+    fn skippable(payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0x50, 0x2a, 0x4d, 0x18];
+        frame.extend((payload.len() as u32).to_le_bytes());
+        frame.extend(payload);
+        frame
+    }
+
+    #[test]
+    fn concatenated_zstd_frames_are_joined() {
+        let mut both = zstd(b"abc");
+        both.extend(zstd(b"def"));
+        assert_eq!(decompress_if_needed(both, TEST_LIMIT).unwrap(), b"abcdef");
+    }
+
+    #[test]
+    fn skippable_zstd_frames_are_passed_over() {
+        let cap = pcap_bytes(1, &two_frames());
+        let (head, tail) = cap.split_at(cap.len() / 2);
+        let mut packed = skippable(&[1, 2, 3, 4]);
+        packed.extend(zstd(head));
+        packed.extend(skippable(&[]));
+        packed.extend(zstd(tail));
+        assert_eq!(decompress_if_needed(packed, TEST_LIMIT).unwrap(), cap);
+    }
+
+    #[test]
+    fn a_skippable_frame_running_past_the_end_is_an_error() {
+        let mut packed = skippable(&[1, 2, 3, 4]);
+        packed.truncate(packed.len() - 1);
+        let err = decompress_if_needed(packed, TEST_LIMIT).unwrap_err();
+        assert!(
+            matches!(err, DecompressError::Corrupt { format: "zstd", .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_limit_covers_all_zstd_frames_together() {
+        let mut both = zstd(&[7u8; 3000]);
+        both.extend(zstd(&[7u8; 3000]));
+        let err = decompress_if_needed(both.clone(), 5999).unwrap_err();
+        assert_eq!(err, DecompressError::TooLarge { limit: 5999 });
+        assert_eq!(decompress_if_needed(both, 6000).unwrap().len(), 6000);
+    }
+
+    #[test]
+    fn uncompressed_data_passes_through() {
+        let cap = pcap_bytes(1, &two_frames());
+        assert_eq!(decompress_if_needed(cap.clone(), TEST_LIMIT).unwrap(), cap);
+        assert!(decompress_if_needed(Vec::new(), TEST_LIMIT)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn truncated_gzip_is_an_error() {
+        let mut packed = gzip(&pcap_bytes(1, &two_frames()));
+        packed.truncate(packed.len() / 2);
+        let err = decompress_if_needed(packed, TEST_LIMIT).unwrap_err();
+        assert!(
+            matches!(err, DecompressError::Corrupt { format: "gzip", .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn garbage_after_the_gzip_magic_is_an_error() {
+        let err = decompress_if_needed(vec![0x1f, 0x8b, 0xff, 0xff, 0xff], TEST_LIMIT).unwrap_err();
+        assert!(
+            matches!(err, DecompressError::Corrupt { format: "gzip", .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn truncated_zstd_is_an_error() {
+        let mut packed = zstd(&pcap_bytes(1, &two_frames()));
+        packed.truncate(packed.len() - 3);
+        let err = decompress_if_needed(packed, TEST_LIMIT).unwrap_err();
+        assert!(
+            matches!(err, DecompressError::Corrupt { format: "zstd", .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn bare_zstd_magic_is_an_error() {
+        let err = decompress_if_needed(ZSTD_MAGIC.to_vec(), TEST_LIMIT).unwrap_err();
+        assert!(
+            matches!(err, DecompressError::Corrupt { format: "zstd", .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn output_over_the_limit_is_refused_and_at_the_limit_is_kept() {
+        let data = vec![7u8; 4096];
+        for packed in [gzip(&data), zstd(&data)] {
+            let err = decompress_if_needed(packed.clone(), 4095).unwrap_err();
+            assert_eq!(err, DecompressError::TooLarge { limit: 4095 });
+            assert_eq!(decompress_if_needed(packed, 4096).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn a_small_stream_expanding_far_past_the_limit_is_cut_off() {
+        let bomb = gzip(&vec![0u8; 8 << 20]);
+        assert!(bomb.len() < 64 << 10);
+        let err = decompress_if_needed(bomb, TEST_LIMIT).unwrap_err();
+        assert_eq!(err, DecompressError::TooLarge { limit: TEST_LIMIT });
+    }
+
+    #[test]
+    fn limit_error_names_the_limit() {
+        let gib = DecompressError::TooLarge { limit: 1 << 30 }.to_string();
+        assert!(gib.contains("1 GiB"), "{gib}");
+        let mib = DecompressError::TooLarge { limit: 1 << 20 }.to_string();
+        assert!(mib.contains("1 MiB"), "{mib}");
+        let odd = DecompressError::TooLarge { limit: 1000 }.to_string();
+        assert!(odd.contains("1000 bytes"), "{odd}");
     }
 
     #[test]

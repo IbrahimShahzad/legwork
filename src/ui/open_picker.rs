@@ -1,52 +1,36 @@
-//! The Open picker popup: a fuzzy search over the capture files below a
-//! folder, recent captures first.
+//! The Open picker popup, like a file explorer: one folder at a time,
+//! `..` first, then folders, then captures.
 //!
-//! The folder is walked once when the popup opens (and again when `ctrl-o`
-//! changes it), bounded in depth and entry count; every key press after
-//! that only re-scores the kept candidates.
-//!
-//! When the query looks like a path the picker browses instead: it lists
-//! one level of the folder the query names, subfolders first, and filters
-//! by the text after the last `/`.
+//! Only the folder shown is read. Typing filters it; a query starting with
+//! `/` or `~` lists the folder it names instead, filtered by the text after
+//! the last `/`. fzf gets every capture below the current folder, walked
+//! only when `ctrl-f` is pressed.
 
 use std::cell::Cell;
-use std::collections::HashSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use super::bars::{draw_hints, Hint};
+use super::folder::{
+    format_date, format_size, is_capture_name, lexical_normalise, list_folder, normalise,
+    recent_entries, tilde, walk, Entry, EntryKind,
+};
 use super::keys::{OPEN_PICKER_KEYS, OPEN_PICKER_KEYS_NO_FZF};
 use super::popup::{draw_key_line, frame_popup};
 use super::theme;
+use super::{clip, printable};
 use crate::app::{move_cursor, App};
 use crate::fuzzy;
 
-/// Deepest folder level walked below the start folder.
-pub const MAX_DEPTH: usize = 6;
-
-/// Most directory entries looked at in one walk.
-pub const MAX_ENTRIES: usize = 20_000;
-
-/// Folders never walked into.
-const SKIPPED_DIRS: [&str; 3] = [".git", "node_modules", "target"];
-
-/// Capture file extensions the loader reads, compared case-insensitively.
-const CAPTURE_EXTENSIONS: [&str; 3] = ["pcap", "pcapng", "cap"];
-
-/// Extension of a compressed capture, listed but not opened.
-const GZIP_EXTENSION: &str = "gz";
-
-/// Most entries read from one browsed folder.
-pub const BROWSE_MAX_ENTRIES: usize = 5_000;
-
 /// Title of the popup.
-const TITLE: &str = "o \u{b7} Open capture (fuzzy)";
+const TITLE: &str = "o \u{b7} Open capture";
 
 /// Width of the popup, borders included.
 const POPUP_WIDTH: u16 = 104;
@@ -54,9 +38,36 @@ const POPUP_WIDTH: u16 = 104;
 /// Height of the popup, borders included; clipped to the screen.
 const POPUP_HEIGHT: u16 = 28;
 
-/// Lines of the popup besides the result list: query, folder, blank, two
-/// note lines, three key lines.
-const FIXED_LINES: u16 = 8;
+/// Lines of the popup besides the result list: folder, filter, a blank
+/// line and two key lines.
+const FIXED_LINES: u16 = 5;
+
+/// Hints on the first key line; the rest go on the second. Two lines keep
+/// every hint whole at 80 columns.
+const KEY_LINE_SIZES: [usize; 1] = [5];
+
+/// Shown before the query.
+const FILTER_LABEL: &str = "filter: ";
+
+/// Shown on the first line instead of a folder while recent captures are
+/// listed.
+const RECENT_HEADING: &str = "recent captures";
+
+/// Cells of the size column.
+const SIZE_WIDTH: usize = 7;
+
+/// Cells of the date column.
+const DATE_WIDTH: usize = 12;
+
+/// Cells between the name and the size, and between the size and the date.
+const COLUMN_GAP: &str = "  ";
+
+/// Cells of everything right of the name: gap, size, gap, date, recent tag.
+const COLUMNS_WIDTH: u16 =
+    (2 * COLUMN_GAP.len() + SIZE_WIDTH + DATE_WIDTH + RECENT_TAG.len()) as u16;
+
+/// Cells of the cursor and pick glyphs before each name.
+const GLYPHS_WIDTH: usize = 4;
 
 /// Drawn after the query, where the next typed character goes.
 const QUERY_CURSOR: &str = "\u{258f}";
@@ -76,155 +87,15 @@ const NOT_SELECTED: &str = "  ";
 /// Marks a recently opened capture.
 const RECENT_TAG: &str = "  recent";
 
-/// Marks a compressed capture.
-const GZIP_TAG: &str = "  gzip, not supported";
-
-/// Shown after the folder while only recent captures are listed.
-const RECENT_ONLY_TAG: &str = " \u{b7} recent only";
-
-/// The muted note under the list, in two lines so it fits 80 columns.
-const NOTE: [&str; 2] = [
-    "built-in fuzzy match, fzf syntax: 'exact ^prefix suffix$ !exclude",
-    "ctrl-f only shown when fzf is installed",
-];
-
-/// Hints on the first and on the second key line; the rest go on the third.
-/// Three lines keep every hint whole at 80 columns.
-const KEY_LINE_SIZES: [usize; 2] = [4, 3];
-
-/// Whether `path` names a capture the loader reads.
-pub fn is_capture_name(path: &Path) -> bool {
-    has_capture_extension(path.extension())
-}
-
-/// Whether `path` names a gzip-compressed capture, such as `a.pcap.gz`.
-pub fn is_gzip_capture(path: &Path) -> bool {
-    let gz = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case(GZIP_EXTENSION));
-    gz && path
-        .file_stem()
-        .is_some_and(|stem| has_capture_extension(Path::new(stem).extension()))
-}
-
-/// Whether `ext` is one of [`CAPTURE_EXTENSIONS`].
-fn has_capture_extension(ext: Option<&std::ffi::OsStr>) -> bool {
-    ext.and_then(|e| e.to_str()).is_some_and(|ext| {
-        CAPTURE_EXTENSIONS
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case(ext))
-    })
-}
-
-/// Capture files (plain and gzip) in `root` and up to [`MAX_DEPTH`] folder
-/// levels below it, sorted. Skips [`SKIPPED_DIRS`], does not follow links
-/// to folders and stops after [`MAX_ENTRIES`] directory entries.
-pub fn walk(root: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut pending = vec![(root.to_path_buf(), 0usize)];
-    let mut seen = 0usize;
-    while let Some((dir, depth)) = pending.pop() {
-        let Ok(listing) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in listing.flatten() {
-            seen += 1;
-            if seen > MAX_ENTRIES {
-                found.sort();
-                return found;
-            }
-            let path = entry.path();
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            if is_dir && depth < MAX_DEPTH && !is_skipped(&path) {
-                pending.push((path, depth + 1));
-            } else if !is_dir && (is_capture_name(&path) || is_gzip_capture(&path)) {
-                found.push(path);
-            }
-        }
-    }
-    found.sort();
-    found
-}
-
-/// Whether the folder `path` is one of [`SKIPPED_DIRS`].
-fn is_skipped(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| SKIPPED_DIRS.contains(&n))
-}
-
-/// One file the picker offers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Candidate {
-    /// The file.
-    pub path: PathBuf,
-    /// What the list shows and the query matches: the path below the
-    /// folder, or the whole path for a file elsewhere.
-    pub label: String,
-    /// Whether the file is one of the recent captures.
-    pub recent: bool,
-    /// Whether the loader can open it (gzip captures cannot).
-    pub supported: bool,
-    /// Whether the row is a folder (browsing only).
-    pub is_dir: bool,
-}
-
-/// What a browsed folder looked like when it was read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Browse {
-    /// The folder listed.
-    pub dir: PathBuf,
-    /// Why the folder could not be read, when it could not.
-    pub error: Option<String>,
-}
-
-impl Candidate {
-    /// A candidate for `path`, labelled relative to `root` when below it.
-    fn new(root: &Path, path: PathBuf, recent: bool) -> Self {
-        let label = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .display()
-            .to_string();
-        let supported = !is_gzip_capture(&path);
-        Candidate {
-            path,
-            label,
-            recent,
-            supported,
-            is_dir: false,
-        }
-    }
-}
-
-/// The recent captures, then the files walked below `root` that are not
-/// recent.
-pub fn candidates(root: &Path, recent: &[PathBuf], walked: Vec<PathBuf>) -> Vec<Candidate> {
-    let recent_set: HashSet<&PathBuf> = recent.iter().collect();
-    let mut list: Vec<Candidate> = recent
-        .iter()
-        .map(|p| Candidate::new(root, p.clone(), true))
-        .collect();
-    list.extend(
-        walked
-            .into_iter()
-            .filter(|p| !recent_set.contains(p))
-            .map(|p| Candidate::new(root, p, false)),
-    );
-    list
-}
-
-/// Whether `query` is typed as a path: `/...`, `~`, `~/...`, `./...`,
-/// `../...`, or anything with a `/`.
+/// Whether `query` is typed as a path: `/...`, `~` or `~/...`.
 fn looks_like_path(query: &str) -> bool {
-    query == "~" || query.contains('/')
+    query.starts_with('/') || query == "~" || query.starts_with("~/")
 }
 
 /// The folder a path-like `query` lists: the part up to the last `/`,
-/// with `~/` expanded to `home` and a relative path resolved against
-/// `root`. `None` when the query is not a path or `~` cannot be expanded.
-fn browse_target(query: &str, root: &Path, home: Option<&Path>) -> Option<PathBuf> {
+/// with `~/` expanded to `home`. `None` when the query is not a path or
+/// `~` cannot be expanded.
+fn browse_target(query: &str, home: Option<&Path>) -> Option<PathBuf> {
     if !looks_like_path(query) {
         return None;
     }
@@ -234,63 +105,28 @@ fn browse_target(query: &str, root: &Path, home: Option<&Path>) -> Option<PathBu
     };
     let path = match folder.strip_prefix("~/") {
         Some(rest) => home?.join(rest),
-        None => root.join(&folder),
+        None => PathBuf::from(folder),
     };
     Some(normalise(&path))
 }
 
-/// One level of `dir`: subfolders first, then capture files (gzip ones
-/// included), each sorted by name, at most [`BROWSE_MAX_ENTRIES`] entries
-/// read. The second value is the error text when `dir` cannot be read.
-fn list_folder(dir: &Path) -> (Vec<Candidate>, Option<String>) {
-    let listing = match std::fs::read_dir(dir) {
-        Ok(listing) => listing,
-        Err(e) => return (Vec::new(), Some(e.to_string())),
-    };
-    let mut folders = Vec::new();
-    let mut files = Vec::new();
-    for entry in listing.take(BROWSE_MAX_ENTRIES).flatten() {
-        let path = entry.path();
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        let is_dir = match entry.file_type() {
-            Ok(t) if t.is_symlink() => path.is_dir(),
-            Ok(t) => t.is_dir(),
-            Err(_) => false,
-        };
-        if is_dir {
-            folders.push((name, path));
-        } else if is_capture_name(&path) || is_gzip_capture(&path) {
-            files.push((name, path));
-        }
-    }
-    folders.sort_by_cached_key(|(name, _)| name.to_lowercase());
-    files.sort_by_cached_key(|(name, _)| name.to_lowercase());
-    let mut rows: Vec<Candidate> = folders
-        .into_iter()
-        .map(|(name, path)| Candidate {
-            path,
-            label: format!("{name}/"),
-            recent: false,
-            supported: true,
-            is_dir: true,
-        })
-        .collect();
-    rows.extend(
-        files
-            .into_iter()
-            .map(|(_, path)| Candidate::new(dir, path, false)),
-    );
-    (rows, None)
+/// What the picker lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum View {
+    /// The current folder, [`OpenPicker::dir`].
+    Folder,
+    /// The folder a typed path names, while the query is a path.
+    Path(PathBuf),
+    /// The recent captures.
+    Recent,
 }
 
-/// A candidate the query matched.
+/// A row the filter kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
-    /// Index into [`OpenPicker::candidates`].
-    pub candidate: usize,
-    /// Character positions of the label the query matched.
+    /// Index into [`OpenPicker::entries`].
+    pub entry: usize,
+    /// Character positions of the label the filter matched.
     pub positions: Vec<usize>,
 }
 
@@ -305,92 +141,140 @@ pub enum PickerOutcome {
     Open(Vec<PathBuf>),
     /// Like `Open`, in a new tab.
     OpenInNewTab(Vec<PathBuf>),
-    /// The cursor file cannot be opened (a gzip capture).
-    Unsupported(PathBuf),
-    /// Hand these candidate labels to fzf.
+    /// Hand these labels to fzf.
     RunFzf(Vec<String>),
 }
 
 /// The Open picker popup state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenPicker {
-    /// The folder walked; labels are relative to it.
-    pub root: PathBuf,
+    /// The current folder.
+    pub dir: PathBuf,
+    /// What `entries` lists.
+    pub view: View,
+    /// The rows of the folder or list shown.
+    pub entries: Vec<Entry>,
+    /// Why the folder shown could not be read, when it could not.
+    pub error: Option<String>,
     /// The recent captures when the picker opened, newest first.
     pub recent: Vec<PathBuf>,
-    /// Every file offered.
-    pub candidates: Vec<Candidate>,
     /// The query as typed.
     pub query: String,
-    /// Whether only recent captures are listed; toggled with `ctrl-r`.
-    pub recent_only: bool,
-    /// Selected candidates, as indexes into `candidates`, in the order
-    /// they were selected.
-    pub selected: Vec<usize>,
+    /// Picked captures, in the order they were picked.
+    pub picked: Vec<PathBuf>,
     /// Index into `hits`.
     pub cursor: usize,
-    /// The candidates the query matches, best first.
+    /// The rows the filter keeps, best first.
     pub hits: Vec<Hit>,
     /// First hit drawn; drawing moves it just enough to keep the cursor
     /// in view.
     pub scroll: Cell<usize>,
     /// The home folder `~/` expands to.
     pub home: Option<PathBuf>,
-    /// The folder being browsed, when the query is a path.
-    pub browse: Option<Browse>,
-    /// The candidates of the plain view, restored when the query stops
-    /// being a path.
-    plain: Vec<Candidate>,
-    /// How many of `candidates` are listed; the rest are selected files
-    /// carried over from another folder.
-    listed: usize,
 }
 
 impl OpenPicker {
-    /// A picker on the capture files below `root`, `recent` first.
-    pub fn new(root: PathBuf, recent: &[PathBuf]) -> Self {
-        let walked = walk(&root);
-        let plain = candidates(&root, recent, walked);
+    /// A picker on the folder `dir`, with `.` and `..` folded out so that
+    /// up is always the real parent. Only that folder is read.
+    pub fn new(dir: PathBuf, recent: &[PathBuf]) -> Self {
+        let dir = lexical_normalise(&dir);
         let mut picker = OpenPicker {
-            listed: plain.len(),
-            candidates: plain.clone(),
-            plain,
-            root,
+            dir: dir.clone(),
+            view: View::Folder,
+            entries: Vec::new(),
+            error: None,
             recent: recent.to_vec(),
             query: String::new(),
-            recent_only: false,
-            selected: Vec::new(),
+            picked: Vec::new(),
             cursor: 0,
             hits: Vec::new(),
             scroll: Cell::new(0),
             home: dirs::home_dir(),
-            browse: None,
         };
-        picker.refresh();
+        picker.go_to(dir, None);
         picker
     }
 
-    /// Re-scores the listed candidates against the filter text and keeps
-    /// the cursor in the list. Ties keep the candidate order, so recent
-    /// captures (or folders, when browsing) stay first.
+    /// Makes `dir` the current folder and lists it with an empty query.
+    /// The cursor goes on `came_from` when it is listed, else on the first
+    /// row after `..`.
+    fn go_to(&mut self, dir: PathBuf, came_from: Option<&Path>) {
+        self.view = View::Folder;
+        self.query.clear();
+        self.load(&dir);
+        self.dir = dir;
+        self.refresh();
+        self.place_cursor(came_from);
+    }
+
+    /// Reads `dir` into `entries` and `error`.
+    fn load(&mut self, dir: &Path) {
+        let listing = list_folder(dir, &self.recent);
+        self.entries = listing.entries;
+        self.error = listing.error;
+    }
+
+    fn place_cursor(&mut self, came_from: Option<&Path>) {
+        let on = |wanted: &dyn Fn(&Entry) -> bool| {
+            self.hits
+                .iter()
+                .position(|h| wanted(&self.entries[h.entry]))
+        };
+        let came_from = came_from.and_then(|path| on(&|e: &Entry| e.path == path));
+        let first_row = on(&|e: &Entry| e.kind != EntryKind::Parent);
+        self.cursor = came_from.or(first_row).unwrap_or(0);
+    }
+
+    /// The folder whose rows are listed: the typed path's, else `dir`.
+    fn shown_dir(&self) -> &Path {
+        match &self.view {
+            View::Path(folder) => folder,
+            View::Folder | View::Recent => &self.dir,
+        }
+    }
+
+    /// Up one folder from the folder shown, the cursor on the folder left.
+    /// The recent list goes back to the current folder instead.
+    fn go_up(&mut self) {
+        if self.view == View::Recent {
+            self.go_to(self.dir.clone(), None);
+            return;
+        }
+        let shown = self.shown_dir().to_path_buf();
+        if let Some(parent) = shown.parent() {
+            self.go_to(parent.to_path_buf(), Some(&shown));
+        }
+    }
+
+    /// Shows the recent captures, or goes back to the current folder.
+    fn toggle_recent(&mut self) {
+        if self.view == View::Recent {
+            self.go_to(self.dir.clone(), None);
+            return;
+        }
+        self.view = View::Recent;
+        self.query.clear();
+        self.entries = recent_entries(&self.recent, self.home.as_deref());
+        self.error = None;
+        self.cursor = 0;
+        self.refresh();
+    }
+
+    /// Re-scores the entries against the filter text and keeps the cursor
+    /// in the list. Ties keep the listing order.
     fn refresh(&mut self) {
-        let filter = self.filter_text().to_string();
-        let query = fuzzy::parse(&filter);
-        let browsing = self.browse.is_some();
-        let show_hidden = filter.starts_with('.');
+        let query = fuzzy::parse(self.filter_text());
         let mut scored: Vec<(i64, Hit)> = self
-            .candidates
+            .entries
             .iter()
-            .take(self.listed)
             .enumerate()
-            .filter(|(_, c)| browsing || !self.recent_only || c.recent)
-            .filter(|(_, c)| !browsing || show_hidden || !c.label.starts_with('.'))
-            .filter_map(|(i, c)| {
-                let (score, positions) = fuzzy::score(&query, &c.label)?;
+            .filter(|(_, e)| self.may_show(e))
+            .filter_map(|(i, e)| {
+                let (score, positions) = fuzzy::score(&query, &e.label)?;
                 Some((
                     score,
                     Hit {
-                        candidate: i,
+                        entry: i,
                         positions,
                     },
                 ))
@@ -401,81 +285,56 @@ impl OpenPicker {
         self.cursor = self.cursor.min(self.hits.len().saturating_sub(1));
     }
 
-    /// The part of the query the candidates are matched against: all of
-    /// it, or the text after the last `/` while browsing.
-    fn filter_text(&self) -> &str {
-        if self.browse.is_none() {
-            return &self.query;
-        }
-        self.query.rsplit_once('/').map_or("", |(_, last)| last)
-    }
-
-    /// Follows the query after an edit: lists the folder it names when it
-    /// looks like a path, goes back to the plain view when it does not,
-    /// then re-scores.
-    fn sync_query(&mut self) {
-        match browse_target(&self.query, &self.root, self.home.as_deref()) {
-            Some(dir) => self.browse_to(dir),
-            None => self.leave_browse(),
-        }
-        self.refresh();
-    }
-
-    /// Lists `dir`, unless it is the folder already listed.
-    fn browse_to(&mut self, dir: PathBuf) {
-        if self.browse.as_ref().is_some_and(|b| b.dir == dir) {
-            return;
-        }
-        let (listing, error) = list_folder(&dir);
-        self.set_candidates(listing);
-        self.browse = Some(Browse { dir, error });
-        self.cursor = 0;
-    }
-
-    /// Goes back to the plain view, when browsing.
-    fn leave_browse(&mut self) {
-        if self.browse.take().is_none() {
-            return;
-        }
-        let plain = self.plain.clone();
-        self.set_candidates(plain);
-        self.cursor = 0;
-    }
-
-    /// Replaces the listed candidates. Selected files that the new list
-    /// lacks stay selected, kept after the listed ones.
-    fn set_candidates(&mut self, listed: Vec<Candidate>) {
-        let kept: Vec<Candidate> = self
-            .selected
-            .iter()
-            .filter_map(|&i| self.candidates.get(i).cloned())
-            .collect();
-        let count = listed.len();
-        let mut all = listed;
-        let mut selected = Vec::with_capacity(kept.len());
-        for file in kept {
-            match all[..count].iter().position(|c| c.path == file.path) {
-                Some(at) => selected.push(at),
-                None => {
-                    all.push(file);
-                    selected.push(all.len() - 1);
-                }
+    /// Whether the filter may show `entry` at all: `..` only with an empty
+    /// query, hidden entries only for a filter starting with `.`.
+    fn may_show(&self, entry: &Entry) -> bool {
+        match entry.kind {
+            EntryKind::Parent => self.query.is_empty(),
+            EntryKind::Folder | EntryKind::Capture => {
+                self.filter_text().starts_with('.') || !entry.label.starts_with('.')
             }
         }
-        self.candidates = all;
-        self.listed = count;
-        self.selected = selected;
     }
 
-    /// The candidate under the cursor, if any.
-    pub fn cursor_candidate(&self) -> Option<&Candidate> {
+    /// The part of the query the entries are matched against: all of it,
+    /// or the text after the last `/` of a typed path.
+    fn filter_text(&self) -> &str {
+        match self.view {
+            View::Path(_) => self.query.rsplit_once('/').map_or("", |(_, last)| last),
+            View::Folder | View::Recent => &self.query,
+        }
+    }
+
+    /// Follows the query after an edit: lists the folder a typed path
+    /// names, goes back to the current folder when the query stops being
+    /// a path, then re-scores and puts the cursor on the best match.
+    fn sync_query(&mut self) {
+        match browse_target(&self.query, self.home.as_deref()) {
+            Some(folder) if self.view != View::Path(folder.clone()) => {
+                self.load(&folder);
+                self.view = View::Path(folder);
+            }
+            Some(_) => {}
+            None if matches!(self.view, View::Path(_)) => {
+                let dir = self.dir.clone();
+                self.load(&dir);
+                self.view = View::Folder;
+            }
+            None => {}
+        }
+        self.refresh();
+        self.place_cursor(None);
+    }
+
+    /// The entry under the cursor, if any.
+    pub fn cursor_entry(&self) -> Option<&Entry> {
         let hit = self.hits.get(self.cursor)?;
-        self.candidates.get(hit.candidate)
+        self.entries.get(hit.entry)
     }
 
-    /// Whether candidate `index` is selected.
-    pub fn is_selected(&self, index: usize) -> bool {
-        self.selected.contains(&index)
+    /// Whether the capture `path` is picked.
+    pub fn is_picked(&self, path: &Path) -> bool {
+        self.picked.iter().any(|p| p == path)
     }
 
     /// Applies one key. `fzf` tells whether `ctrl-f` may hand off to fzf.
@@ -488,13 +347,11 @@ impl OpenPicker {
         }
         match key.code {
             KeyCode::Esc => return PickerOutcome::Close,
-            KeyCode::Enter => return self.enter(),
+            KeyCode::Enter | KeyCode::Right => return self.enter(),
+            KeyCode::Left => self.go_up(),
             KeyCode::Tab => self.complete(),
-            KeyCode::Null => self.toggle_selected(),
-            KeyCode::Backspace => {
-                self.query.pop();
-                self.sync_query();
-            }
+            KeyCode::Char(' ') | KeyCode::Null => self.toggle_picked(),
+            KeyCode::Backspace => self.backspace(),
             KeyCode::Char(c) => {
                 self.query.push(c);
                 self.sync_query();
@@ -504,86 +361,70 @@ impl OpenPicker {
         PickerOutcome::Stay
     }
 
-    /// `ctrl-space` (or the NUL key some terminals send) picks a file for a
-    /// merge, `ctrl-r` toggles recent only, `ctrl-o` changes the folder,
-    /// `ctrl-f` hands the list to fzf when it is installed, `ctrl-t` opens
-    /// like enter in a new tab.
+    /// `ctrl-space` (or the NUL key some terminals send) picks, `ctrl-r`
+    /// shows the recent captures, `ctrl-f` hands the captures below the
+    /// current folder to fzf when it is installed, `ctrl-t` opens like
+    /// enter in a new tab.
     fn control_key(&mut self, code: KeyCode, fzf: bool) -> PickerOutcome {
         match code {
-            KeyCode::Char(' ') | KeyCode::Null => self.toggle_selected(),
+            KeyCode::Char(' ') | KeyCode::Null => self.toggle_picked(),
             KeyCode::Char('t') => {
                 return match self.enter() {
                     PickerOutcome::Open(paths) => PickerOutcome::OpenInNewTab(paths),
                     other => other,
                 }
             }
-            KeyCode::Char('r') => {
-                self.recent_only = !self.recent_only;
-                self.cursor = 0;
-                self.refresh();
-            }
-            KeyCode::Char('o') => self.change_folder(),
+            KeyCode::Char('r') => self.toggle_recent(),
             KeyCode::Char('f') if fzf => return PickerOutcome::RunFzf(self.fzf_candidates()),
             _ => {}
         }
         PickerOutcome::Stay
     }
 
-    /// On a folder row, goes into the folder and stays. Otherwise the
-    /// selected captures, or else the one under the cursor.
-    fn enter(&mut self) -> PickerOutcome {
-        if self.cursor_candidate().is_some_and(|c| c.is_dir) {
-            self.descend();
-            return PickerOutcome::Stay;
-        }
-        if !self.selected.is_empty() {
-            let paths = self
-                .selected
-                .iter()
-                .filter_map(|&i| self.candidates.get(i))
-                .map(|c| c.path.clone())
-                .collect();
-            return PickerOutcome::Open(paths);
-        }
-        match self.cursor_candidate() {
-            None => PickerOutcome::Stay,
-            Some(c) if !c.supported => PickerOutcome::Unsupported(c.path.clone()),
-            Some(c) => PickerOutcome::Open(vec![c.path.clone()]),
-        }
-    }
-
-    /// Rewrites the query to the folder under the cursor followed by `/`,
-    /// keeping the folder part as typed (`~`, relative or absolute).
-    fn descend(&mut self) {
-        let Some(label) = self.cursor_candidate().map(|c| c.label.clone()) else {
+    /// Deletes the last query letter; with an empty query goes up.
+    fn backspace(&mut self) {
+        if self.query.pop().is_none() {
+            self.go_up();
             return;
-        };
-        self.query = format!("{}{label}", self.typed_folder());
+        }
         self.sync_query();
     }
 
+    /// On `..` or a folder, goes there and stays. On a capture, opens the
+    /// picked captures, or else that one.
+    fn enter(&mut self) -> PickerOutcome {
+        let Some(entry) = self.cursor_entry() else {
+            return PickerOutcome::Stay;
+        };
+        let (kind, path) = (entry.kind, entry.path.clone());
+        match kind {
+            EntryKind::Parent => {
+                let left = self.shown_dir().to_path_buf();
+                self.go_to(path, Some(&left));
+            }
+            EntryKind::Folder => self.go_to(path, None),
+            EntryKind::Capture if self.picked.is_empty() => return PickerOutcome::Open(vec![path]),
+            EntryKind::Capture => return PickerOutcome::Open(self.picked.clone()),
+        }
+        PickerOutcome::Stay
+    }
+
     /// The folder part of the query as typed, up to and including the last
-    /// `/` (`~` counts as `~/`); empty for a plain query.
+    /// `/` (`~` counts as `~/`).
     fn typed_folder(&self) -> String {
         match self.query.rsplit_once('/') {
             Some((head, _)) => format!("{head}/"),
-            None if self.query == "~" => "~/".to_string(),
-            None => String::new(),
+            None => "~/".to_string(),
         }
     }
 
-    /// Tab completion, like a shell. Browsing a path: extends the last
-    /// segment to the longest common prefix of the entries whose names start
-    /// with it (case-insensitive); when that adds nothing, replaces the
-    /// segment with the highlighted entry. A plain query is replaced by the
-    /// highlighted entry's path. Does nothing without a highlighted entry.
+    /// Tab completion of a typed path, like a shell: extends the last
+    /// segment to the longest common prefix of the entries whose names
+    /// start with it (case-insensitive); when that adds nothing, replaces
+    /// the segment with the highlighted entry. Does nothing outside a typed
+    /// path or without a highlighted entry.
     fn complete(&mut self) {
-        if self.browse.is_none() {
-            let Some(path) = self.cursor_candidate().map(|c| c.path.clone()) else {
-                return;
-            };
-            self.query = path.display().to_string();
-            self.sync_query();
+        if !matches!(self.view, View::Path(_)) {
             return;
         }
         let segment = self.filter_text().to_string();
@@ -591,8 +432,8 @@ impl OpenPicker {
         let completion = if common.chars().count() > segment.chars().count() {
             common
         } else {
-            match self.cursor_candidate() {
-                Some(c) => c.label.clone(),
+            match self.cursor_entry() {
+                Some(e) => e.label.clone(),
                 None => return,
             }
         };
@@ -601,14 +442,16 @@ impl OpenPicker {
     }
 
     /// The longest prefix, in the spelling of the first entry, shared by the
-    /// listed entries whose names start with `segment` (case-insensitive).
-    /// Hidden entries count only when `segment` starts with a dot. Empty
-    /// when nothing starts with `segment`.
+    /// names that start with `segment` (case-insensitive). Hidden entries
+    /// count only when `segment` starts with a dot. Empty when nothing
+    /// starts with `segment`.
     fn common_prefix(&self, segment: &str) -> String {
         let wanted = segment.to_lowercase();
-        let mut names = self.candidates[..self.listed]
+        let mut names = self
+            .entries
             .iter()
-            .map(|c| c.label.as_str())
+            .filter(|e| e.kind != EntryKind::Parent)
+            .map(|e| e.label.as_str())
             .filter(|name| segment.starts_with('.') || !name.starts_with('.'))
             .filter(|name| name.to_lowercase().starts_with(&wanted));
         let Some(first) = names.next() else {
@@ -626,21 +469,21 @@ impl OpenPicker {
         common.into_iter().collect()
     }
 
-    /// Selects or unselects the cursor candidate and moves to the next row.
-    /// Unsupported files cannot be selected.
-    fn toggle_selected(&mut self) {
-        let Some(hit) = self.hits.get(self.cursor) else {
+    /// Picks or unpicks the capture under the cursor and moves down.
+    /// Folders and `..` cannot be picked.
+    fn toggle_picked(&mut self) {
+        let Some(entry) = self.cursor_entry() else {
             return;
         };
-        let index = hit.candidate;
-        if !self.candidates[index].supported || self.candidates[index].is_dir {
+        if entry.kind != EntryKind::Capture {
             return;
         }
-        match self.selected.iter().position(|&i| i == index) {
+        let path = entry.path.clone();
+        match self.picked.iter().position(|p| *p == path) {
             Some(at) => {
-                self.selected.remove(at);
+                self.picked.remove(at);
             }
-            None => self.selected.push(index),
+            None => self.picked.push(path),
         }
         move_cursor(
             &mut self.cursor,
@@ -649,69 +492,32 @@ impl OpenPicker {
         );
     }
 
-    /// Walks a new folder: the one the query names (absolute, `~/`, or
-    /// below the current folder), else the parent of the current one. The
-    /// query and the selection are cleared.
-    fn change_folder(&mut self) {
-        let target = self
-            .query_folder()
-            .or_else(|| self.root.parent().map(Path::to_path_buf));
-        let Some(target) = target else {
-            return;
-        };
-        *self = OpenPicker::new(normalise(&target), &self.recent);
-    }
-
-    /// The folder the query names, if it names one.
-    fn query_folder(&self) -> Option<PathBuf> {
-        let text = self.query.trim();
-        if text.is_empty() {
-            return None;
-        }
-        let path = match text.strip_prefix("~/") {
-            Some(rest) => dirs::home_dir()?.join(rest),
-            None => self.root.join(text),
-        };
-        path.is_dir().then_some(path)
-    }
-
-    /// Labels of the supported candidates in view (recent only honoured,
-    /// the query not), for fzf to filter itself.
+    /// Every capture below the current folder, labelled relative to it,
+    /// for fzf to filter. Walked only now, never when the picker opens.
     pub fn fzf_candidates(&self) -> Vec<String> {
-        self.candidates
+        walk(&self.dir)
             .iter()
-            .take(self.listed)
-            .filter(|c| c.supported && !c.is_dir && (!self.recent_only || c.recent))
-            .map(|c| c.label.clone())
+            .map(|p| p.strip_prefix(&self.dir).unwrap_or(p).display().to_string())
             .collect()
     }
 
-    /// Selects the candidates whose labels fzf printed, replacing the
-    /// selection, clears the query and puts the cursor on the first of
-    /// them. Returns how many were selected; with none, nothing changes.
+    /// Picks the captures whose labels fzf printed, in its order, replacing
+    /// the picks, and clears the query. Labels that are not captures below
+    /// the current folder are skipped. Returns how many were picked; with
+    /// none, nothing changes.
     pub fn select_labels(&mut self, labels: &[String]) -> usize {
-        let picked: Vec<usize> = labels
+        let found: Vec<PathBuf> = labels
             .iter()
-            .filter_map(|l| {
-                self.candidates
-                    .iter()
-                    .take(self.listed)
-                    .position(|c| c.supported && !c.is_dir && &c.label == l)
-            })
+            .map(|label| self.dir.join(label))
+            .filter(|path| path.is_file() && is_capture_name(path))
             .collect();
-        if picked.is_empty() {
+        if found.is_empty() {
             return 0;
         }
-        self.selected = picked;
+        self.picked = found;
         self.query.clear();
         self.sync_query();
-        let first = self.selected[0];
-        self.cursor = self
-            .hits
-            .iter()
-            .position(|h| h.candidate == first)
-            .unwrap_or(0);
-        self.selected.len()
+        self.picked.len()
     }
 }
 
@@ -729,24 +535,18 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
         height: 1,
         ..inner
     };
-    draw_query(frame, row(0), picker);
-    draw_folder(frame, row(1), picker);
+    draw_heading(frame, row(0), picker);
+    draw_filter(frame, row(1), picker);
     let list_area = Rect {
         y: inner.y + 2,
         height: inner.height - FIXED_LINES,
         ..inner
     };
     draw_list(frame, list_area, picker);
-    let muted = Style::new().fg(theme::MUTED);
-    for (i, note) in NOTE.iter().enumerate() {
-        frame.render_widget(Line::styled(*note, muted), row(inner.height - 5 + i as u16));
-    }
     let hints = picker_hints(app.fzf_available);
-    let (first, rest) = hints.split_at(KEY_LINE_SIZES[0].min(hints.len()));
-    let (second, third) = rest.split_at(KEY_LINE_SIZES[1].min(rest.len()));
-    draw_hints(frame, row(inner.height - 3), first);
-    draw_hints(frame, row(inner.height - 2), second);
-    draw_key_line(frame, inner, third);
+    let (first, second) = hints.split_at(KEY_LINE_SIZES[0].min(hints.len()));
+    draw_hints(frame, row(inner.height - 2), first);
+    draw_key_line(frame, inner, second);
 }
 
 /// The picker's keys: `ctrl-f` only when fzf is installed.
@@ -757,62 +557,93 @@ pub fn picker_hints(fzf: bool) -> &'static [Hint] {
     }
 }
 
-/// The query with its amber cursor, the result count at the right.
-fn draw_query(frame: &mut Frame, area: Rect, picker: &OpenPicker) {
-    let line = Line::from(vec![
-        Span::raw(picker.query.clone()),
-        Span::styled(QUERY_CURSOR, Style::new().fg(theme::CURSOR)),
-    ]);
-    frame.render_widget(line, area);
-    let count = format!("{}/{}", picker.hits.len(), picker.listed);
-    let width = (count.chars().count() as u16).min(area.width);
+/// The folder shown (or why it cannot be read, or that recent captures
+/// are listed) and, at the right, the hits out of the entries and the
+/// picked count.
+fn draw_heading(frame: &mut Frame, area: Rect, picker: &OpenPicker) {
+    let count = count_text(picker);
+    let count_width = (count.chars().count() as u16).min(area.width);
     let right = Rect {
-        x: area.x + area.width - width,
-        width,
+        x: area.x + area.width - count_width,
+        width: count_width,
         ..area
     };
     frame.render_widget(Line::styled(count, Style::new().fg(theme::MUTED)), right);
+    let (text, color) = heading_text(picker);
+    let room = usize::from(area.width.saturating_sub(count_width + 1));
+    frame.render_widget(
+        Line::styled(clip(&text, room), Style::new().fg(color)),
+        area,
+    );
 }
 
-/// The folder listed (the one walked, or the one browsed) and, when it
-/// cannot be read, why; plain view also says when only recent captures
-/// are listed.
-fn draw_folder(frame: &mut Frame, area: Rect, picker: &OpenPicker) {
-    let (text, color) = match &picker.browse {
-        Some(Browse {
-            dir,
-            error: Some(error),
-        }) => (
-            format!("{}: cannot read ({error})", dir.display()),
-            theme::ERROR,
-        ),
-        Some(Browse { dir, .. }) => (format!("in {}", dir.display()), theme::MUTED),
-        None => {
-            let mut text = format!("in {}", picker.root.display());
-            if picker.recent_only {
-                text.push_str(RECENT_ONLY_TAG);
-            }
-            (text, theme::MUTED)
-        }
-    };
-    frame.render_widget(Line::styled(text, Style::new().fg(color)), area);
+/// What the first line says on the left, and in which color.
+fn heading_text(picker: &OpenPicker) -> (String, Color) {
+    if picker.view == View::Recent {
+        return (RECENT_HEADING.to_string(), theme::MUTED);
+    }
+    let folder = tilde(picker.shown_dir(), picker.home.as_deref());
+    match &picker.error {
+        Some(error) => (format!("{folder}: cannot read ({error})"), theme::ERROR),
+        None => (folder, theme::MUTED),
+    }
 }
 
-/// The matching files, the cursor row kept in view.
-/// Only the rows in view are built.
+/// `{hits} / {entries}`: the rows the filter keeps out of those it may
+/// show, both without `..`; then the picked count when files are picked.
+fn count_text(picker: &OpenPicker) -> String {
+    let counted = |e: &Entry| e.kind != EntryKind::Parent && picker.may_show(e);
+    let hits = picker
+        .hits
+        .iter()
+        .filter(|h| counted(&picker.entries[h.entry]))
+        .count();
+    let entries = picker.entries.iter().filter(|e| counted(e)).count();
+    let mut count = format!("{hits} / {entries}");
+    if !picker.picked.is_empty() {
+        count.push_str(&format!(" \u{b7} {} picked", picker.picked.len()));
+    }
+    count
+}
+
+/// `filter: `, the query and its amber cursor.
+fn draw_filter(frame: &mut Frame, area: Rect, picker: &OpenPicker) {
+    let line = Line::from(vec![
+        Span::styled(FILTER_LABEL, Style::new().fg(theme::MUTED)),
+        Span::raw(printable(&picker.query).into_owned()),
+        Span::styled(QUERY_CURSOR, Style::new().fg(theme::CURSOR)),
+    ]);
+    frame.render_widget(line, area);
+}
+
+/// The rows the filter keeps, the cursor row kept in view: names on the
+/// left, size and date in columns on the right. Only the rows in view are
+/// built.
 fn draw_list(frame: &mut Frame, area: Rect, picker: &OpenPicker) {
     let rows = usize::from(area.height);
     let first = window_start(picker.scroll.get(), picker.cursor, rows, picker.hits.len());
     picker.scroll.set(first);
-    let lines: Vec<Line> = picker
-        .hits
-        .iter()
-        .enumerate()
-        .skip(first)
-        .take(rows)
-        .map(|(row, hit)| hit_line(picker, hit, row == picker.cursor))
+    let columns_width = COLUMNS_WIDTH.min(area.width);
+    let names_area = Rect {
+        width: area.width - columns_width,
+        ..area
+    };
+    let columns_area = Rect {
+        x: names_area.x + names_area.width,
+        width: columns_width,
+        ..area
+    };
+    let name_width = usize::from(names_area.width).saturating_sub(GLYPHS_WIDTH);
+    let now = Local::now();
+    let shown = || picker.hits.iter().enumerate().skip(first).take(rows);
+    let names: Vec<Line> = shown()
+        .map(|(row, hit)| hit_line(picker, hit, row == picker.cursor, name_width))
         .collect();
-    frame.render_widget(Paragraph::new(lines), area);
+    let columns: Vec<Line> = shown()
+        .map(|(_, hit)| columns_line(&picker.entries[hit.entry], now))
+        .collect();
+    frame.render_widget(Paragraph::new(names), names_area);
+    frame.render_widget(Paragraph::new(columns), columns_area);
 }
 
 /// First row of a `rows`-high window over `len` rows that shows `cursor`,
@@ -832,45 +663,21 @@ pub fn window_start(scroll: usize, cursor: usize, rows: usize, len: usize) -> us
     start
 }
 
-/// `path` with links and `..` resolved; when it cannot be resolved on
-/// disk, `.` and `..` are folded without touching the file system.
-pub fn normalise(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| lexical_normalise(path))
-}
-
-/// Folds `.` and `..` components of `path` without touching the file
-/// system; `..` above the root stays at the root.
-fn lexical_normalise(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() && !out.has_root() {
-                    out.push(part);
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// One result row: cursor and selection glyphs, the label with its matched
-/// letters amber and bold, and the recent or gzip tag.
-fn hit_line(picker: &OpenPicker, hit: &Hit, is_cursor: bool) -> Line<'static> {
-    let candidate = &picker.candidates[hit.candidate];
-    let muted = Style::new().fg(theme::MUTED);
-    let base = match (candidate.supported, candidate.is_dir, is_cursor) {
-        (false, _, _) => muted,
-        (true, true, true) => Style::new().fg(theme::HEADING).add_modifier(Modifier::BOLD),
-        (true, true, false) => Style::new().fg(theme::HEADING),
-        (true, false, true) => Style::new().add_modifier(Modifier::BOLD),
-        (true, false, false) => Style::new(),
+/// The name part of a row: cursor and pick glyphs, then the label cut to
+/// `width` cells with its matched letters amber and bold. Folders and `..`
+/// use the heading color.
+fn hit_line(picker: &OpenPicker, hit: &Hit, is_cursor: bool, width: usize) -> Line<'static> {
+    let entry = &picker.entries[hit.entry];
+    let is_folder = entry.kind != EntryKind::Capture;
+    let base = match (is_folder, is_cursor) {
+        (true, true) => Style::new().fg(theme::HEADING).add_modifier(Modifier::BOLD),
+        (true, false) => Style::new().fg(theme::HEADING),
+        (false, true) => Style::new().add_modifier(Modifier::BOLD),
+        (false, false) => Style::new(),
     };
     let matched = Style::new().fg(theme::CURSOR).add_modifier(Modifier::BOLD);
     let glyph = if is_cursor { CURSOR_GLYPH } else { NO_CURSOR };
-    let mark = match picker.is_selected(hit.candidate) {
+    let mark = match picker.is_picked(&entry.path) {
         true => SELECTED_GLYPH,
         false => NOT_SELECTED,
     };
@@ -878,29 +685,42 @@ fn hit_line(picker: &OpenPicker, hit: &Hit, is_cursor: bool) -> Line<'static> {
         Span::styled(glyph, Style::new().fg(theme::CURSOR)),
         Span::styled(mark, Style::new().fg(theme::CURSOR)),
     ];
-    for (i, c) in candidate.label.chars().enumerate() {
+    for (i, c) in clip(&entry.label, width).chars().enumerate() {
         let style = match hit.positions.contains(&i) {
             true => matched,
             false => base,
         };
         spans.push(Span::styled(c.to_string(), style));
     }
-    if candidate.recent {
-        spans.push(Span::styled(RECENT_TAG, muted));
-    }
-    if !candidate.supported {
-        spans.push(Span::styled(GZIP_TAG, muted));
-    }
     Line::from(spans)
+}
+
+/// The columns part of a row: size, date and the recent tag. Folders have
+/// no size; `..` has neither.
+fn columns_line(entry: &Entry, now: DateTime<Local>) -> Line<'static> {
+    let size = entry.size.map(format_size).unwrap_or_default();
+    let date = entry
+        .modified
+        .map(|at| format_date(at.into(), now))
+        .unwrap_or_default();
+    let tag = if entry.recent { RECENT_TAG } else { "" };
+    let text = format!("{COLUMN_GAP}{size:>SIZE_WIDTH$}{COLUMN_GAP}{date:<DATE_WIDTH$}");
+    Line::from(vec![
+        Span::raw(text),
+        Span::styled(tag, Style::new().fg(theme::MUTED)),
+    ])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::folder::{tilde, EntryKind, MAX_DEPTH};
+    use chrono::{Local, TimeZone};
     use crossterm::event::KeyEvent;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use ratatui::Terminal;
+    use tempfile::TempDir;
 
     fn touch(root: &Path, rel: &str) -> PathBuf {
         let path = root.join(rel);
@@ -913,7 +733,7 @@ mod tests {
         picker
             .hits
             .iter()
-            .map(|h| picker.candidates[h.candidate].label.as_str())
+            .map(|h| picker.entries[h.entry].label.as_str())
             .collect()
     }
 
@@ -925,240 +745,445 @@ mod tests {
         picker.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL), fzf)
     }
 
-    fn pick(picker: &mut OpenPicker) {
-        picker.key(
-            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
-            false,
-        );
-    }
-
     fn type_str(picker: &mut OpenPicker, text: &str) {
         for c in text.chars() {
             press(picker, KeyCode::Char(c));
         }
     }
 
-    #[test]
-    fn walk_lists_captures_below_and_skips_noise() {
+    fn cursor_label(picker: &OpenPicker) -> &str {
+        picker.cursor_entry().map_or("", |e| e.label.as_str())
+    }
+
+    /// `a.pcap` and `sub/b.pcap` in a fresh folder.
+    fn tree() -> (TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        touch(root, "a.pcap");
-        touch(root, "sub/b.PCAPNG");
-        touch(root, "sub/deeper/c.cap");
-        touch(root, "z.pcap.gz");
-        touch(root, "notes.txt");
-        touch(root, "archive.gz");
-        touch(root, ".git/x.pcap");
-        touch(root, "node_modules/x.pcap");
-        touch(root, "target/x.pcap");
-        let picker = OpenPicker::new(root.to_path_buf(), &[]);
-        assert_eq!(
-            labels(&picker),
-            vec!["a.pcap", "sub/b.PCAPNG", "sub/deeper/c.cap", "z.pcap.gz"]
-        );
-        let gz = &picker.candidates[3];
-        assert!(!gz.supported);
-        assert!(picker.candidates[..3].iter().all(|c| c.supported));
+        let root = normalise(dir.path());
+        touch(&root, "a.pcap");
+        touch(&root, "sub/b.pcap");
+        (dir, root)
+    }
+
+    /// A picker on an empty folder of its own.
+    fn start_elsewhere() -> (TempDir, OpenPicker) {
+        let start = tempfile::tempdir().unwrap();
+        let picker = OpenPicker::new(normalise(start.path()), &[]);
+        (start, picker)
     }
 
     #[test]
-    fn walk_stops_below_the_maximum_depth() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let deep = |levels: usize| {
-            let folders: Vec<&str> = std::iter::repeat_n("d", levels).collect();
-            format!("{}/x{levels}.pcap", folders.join("/"))
-        };
-        touch(root, &deep(MAX_DEPTH));
-        touch(root, &deep(MAX_DEPTH + 1));
-        let found = walk(root);
-        assert_eq!(found, vec![root.join(deep(MAX_DEPTH))]);
+    fn opens_on_one_folder_with_the_cursor_after_the_parent_row() {
+        let (_keep, root) = tree();
+        let picker = OpenPicker::new(root.clone(), &[]);
+        assert_eq!(picker.dir, root);
+        assert_eq!(picker.view, View::Folder);
+        assert_eq!(labels(&picker), ["..", "sub/", "a.pcap"]);
+        assert_eq!(picker.cursor, 1);
+        assert_eq!(cursor_label(&picker), "sub/");
     }
 
     #[test]
-    fn recent_captures_come_first_once_and_marked() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let a = touch(root, "a.pcap");
-        let b = touch(root, "b.pcap");
-        let elsewhere = PathBuf::from("/elsewhere/r.pcap");
-        let picker = OpenPicker::new(root.to_path_buf(), &[b.clone(), elsewhere.clone()]);
-        assert_eq!(
-            labels(&picker),
-            vec!["b.pcap", "/elsewhere/r.pcap", "a.pcap"]
-        );
-        assert!(picker.candidates[0].recent && picker.candidates[1].recent);
-        assert!(!picker.candidates[2].recent);
-        assert_eq!(picker.candidates[2].path, a);
+    fn typing_filters_only_this_folder_and_hides_the_parent_row() {
+        let (_keep, root) = tree();
+        let mut picker = OpenPicker::new(root, &[]);
+        type_str(&mut picker, "b.p");
+        assert!(labels(&picker).is_empty(), "{:?}", labels(&picker));
+        for _ in 0..3 {
+            press(&mut picker, KeyCode::Backspace);
+        }
+        assert_eq!(labels(&picker), ["..", "sub/", "a.pcap"]);
+        type_str(&mut picker, "a.p");
+        assert_eq!(labels(&picker), ["a.pcap"]);
+        assert_eq!(picker.hits[0].positions, [0, 1, 2]);
     }
 
     #[test]
-    fn typing_filters_and_reports_highlight_positions() {
+    fn editing_the_query_puts_the_cursor_on_the_best_match() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        touch(root, "alpha/invite.pcap");
-        touch(root, "beta/register.pcap");
-        let mut picker = OpenPicker::new(root.to_path_buf(), &[]);
-        type_str(&mut picker, "reg");
-        assert_eq!(labels(&picker), vec!["beta/register.pcap"]);
-        assert_eq!(picker.hits[0].positions, vec![5, 6, 7]);
+        let root = normalise(dir.path());
+        touch(&root, "run1/a.pcap");
+        touch(&root, "run2/a.pcap");
+        touch(&root, "b.pcap");
+        let mut picker = OpenPicker::new(root, &[]);
+        press(&mut picker, KeyCode::Down);
+        type_str(&mut picker, "ru");
+        assert_eq!(labels(&picker), ["run1/", "run2/"]);
+        assert_eq!(cursor_label(&picker), "run1/");
         press(&mut picker, KeyCode::Backspace);
         press(&mut picker, KeyCode::Backspace);
-        press(&mut picker, KeyCode::Backspace);
-        assert_eq!(picker.hits.len(), 2);
-        type_str(&mut picker, "!alpha");
-        assert_eq!(labels(&picker), vec!["beta/register.pcap"]);
+        assert_eq!(cursor_label(&picker), "run1/");
+    }
+
+    #[test]
+    fn a_start_folder_with_dots_is_folded_so_up_goes_up() {
+        let (_keep, root) = tree();
+        let mut picker = OpenPicker::new(root.join("sub/./.."), &[]);
+        assert_eq!(picker.dir, root);
+        press(&mut picker, KeyCode::Left);
+        assert_eq!(picker.dir, root.parent().unwrap());
     }
 
     #[test]
     fn question_mark_and_letters_are_query_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut picker = OpenPicker::new(dir.path().to_path_buf(), &[]);
-        type_str(&mut picker, "?q s");
-        assert_eq!(picker.query, "?q s");
+        let (_keep, root) = tree();
+        let mut picker = OpenPicker::new(root, &[]);
+        type_str(&mut picker, "?qso");
+        assert_eq!(picker.query, "?qso");
     }
 
     #[test]
-    fn ctrl_space_selects_moves_down_and_unselects() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let a = touch(root, "a.pcap");
-        let b = touch(root, "b.pcap");
-        let mut picker = OpenPicker::new(root.to_path_buf(), &[]);
-        pick(&mut picker);
-        assert_eq!(picker.cursor, 1);
-        pick(&mut picker);
-        assert_eq!(picker.selected, vec![0, 1]);
-        assert_eq!(
-            press(&mut picker, KeyCode::Enter),
-            PickerOutcome::Open(vec![a, b.clone()])
-        );
+    fn enter_and_right_go_into_a_folder_and_clear_the_query() {
+        let (_keep, root) = tree();
+        let mut picker = OpenPicker::new(root.clone(), &[]);
+        type_str(&mut picker, "su");
+        assert_eq!(press(&mut picker, KeyCode::Enter), PickerOutcome::Stay);
+        assert_eq!(picker.dir, root.join("sub"));
+        assert_eq!(picker.query, "");
+        assert_eq!(labels(&picker), ["..", "b.pcap"]);
+        press(&mut picker, KeyCode::Left);
+        assert_eq!(cursor_label(&picker), "sub/");
+        assert_eq!(press(&mut picker, KeyCode::Right), PickerOutcome::Stay);
+        assert_eq!(picker.dir, root.join("sub"));
+    }
+
+    #[test]
+    fn left_and_backspace_on_an_empty_query_go_up_onto_the_folder_left() {
+        let (_keep, root) = tree();
+        let mut picker = OpenPicker::new(root.join("sub"), &[]);
+        press(&mut picker, KeyCode::Left);
+        assert_eq!(picker.dir, root);
+        assert_eq!(cursor_label(&picker), "sub/");
+        press(&mut picker, KeyCode::Enter);
+        assert_eq!(picker.dir, root.join("sub"));
+        press(&mut picker, KeyCode::Backspace);
+        assert_eq!(picker.dir, root);
+        assert_eq!(cursor_label(&picker), "sub/");
+    }
+
+    #[test]
+    fn enter_on_the_parent_row_goes_up_onto_the_folder_left() {
+        let (_keep, root) = tree();
+        let mut picker = OpenPicker::new(root.join("sub"), &[]);
         press(&mut picker, KeyCode::Home);
-        pick(&mut picker);
-        assert_eq!(picker.selected, vec![1]);
-        assert_eq!(
-            press(&mut picker, KeyCode::Enter),
-            PickerOutcome::Open(vec![b])
-        );
+        assert_eq!(cursor_label(&picker), "..");
+        assert_eq!(press(&mut picker, KeyCode::Enter), PickerOutcome::Stay);
+        assert_eq!(picker.dir, root);
+        assert_eq!(cursor_label(&picker), "sub/");
     }
 
     #[test]
-    fn enter_opens_the_cursor_file_and_refuses_gzip() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let a = touch(root, "a.pcap");
-        let gz = touch(root, "b.pcap.gz");
-        let mut picker = OpenPicker::new(root.to_path_buf(), &[]);
+    fn backspace_with_text_only_deletes_a_letter() {
+        let (_keep, root) = tree();
+        let mut picker = OpenPicker::new(root.join("sub"), &[]);
+        type_str(&mut picker, "bq");
+        press(&mut picker, KeyCode::Backspace);
+        assert_eq!(picker.query, "b");
+        assert_eq!(picker.dir, root.join("sub"));
+    }
+
+    #[test]
+    fn at_the_root_folder_up_does_nothing() {
+        let mut picker = OpenPicker::new(PathBuf::from("/"), &[]);
+        assert!(picker.entries.iter().all(|e| e.kind != EntryKind::Parent));
+        press(&mut picker, KeyCode::Left);
+        press(&mut picker, KeyCode::Backspace);
+        assert_eq!(picker.dir, PathBuf::from("/"));
+    }
+
+    #[test]
+    fn an_unreadable_folder_shows_its_error_and_left_still_goes_up() {
+        let (_keep, root) = tree();
+        let mut picker = OpenPicker::new(root.join("gone"), &[]);
+        assert!(picker.error.is_some());
+        assert!(picker.hits.is_empty());
+        assert_eq!(press(&mut picker, KeyCode::Enter), PickerOutcome::Stay);
+        press(&mut picker, KeyCode::Left);
+        assert_eq!(picker.dir, root);
+        assert_eq!(picker.error, None);
+        assert_eq!(cursor_label(&picker), "sub/");
+    }
+
+    #[test]
+    fn enter_opens_the_capture_or_the_picks() {
+        let (_keep, root) = tree();
+        let gz = touch(&root, "c.pcap.gz");
+        let mut picker = OpenPicker::new(root.clone(), &[]);
+        assert_eq!(labels(&picker), ["..", "sub/", "a.pcap", "c.pcap.gz"]);
+        press(&mut picker, KeyCode::Down);
         assert_eq!(
             press(&mut picker, KeyCode::Enter),
-            PickerOutcome::Open(vec![a])
+            PickerOutcome::Open(vec![root.join("a.pcap")])
         );
         press(&mut picker, KeyCode::Down);
-        pick(&mut picker);
-        assert!(picker.selected.is_empty());
+        press(&mut picker, KeyCode::Char(' '));
+        assert_eq!(picker.picked, std::slice::from_ref(&gz));
+        press(&mut picker, KeyCode::Up);
+        assert_eq!(cursor_label(&picker), "a.pcap");
         assert_eq!(
             press(&mut picker, KeyCode::Enter),
-            PickerOutcome::Unsupported(gz)
+            PickerOutcome::Open(vec![gz])
         );
-        assert_eq!(press(&mut picker, KeyCode::Esc), PickerOutcome::Close);
     }
 
     #[test]
     fn enter_on_an_empty_list_stays() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut picker = OpenPicker::new(dir.path().to_path_buf(), &[]);
+        let (_keep, root) = tree();
+        let mut picker = OpenPicker::new(root, &[]);
+        type_str(&mut picker, "zzzz");
         assert_eq!(press(&mut picker, KeyCode::Enter), PickerOutcome::Stay);
+        assert_eq!(press(&mut picker, KeyCode::Esc), PickerOutcome::Close);
     }
 
     #[test]
-    fn ctrl_r_lists_recent_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        touch(root, "a.pcap");
-        let b = touch(root, "b.pcap");
-        let mut picker = OpenPicker::new(root.to_path_buf(), &[b]);
-        assert_eq!(picker.hits.len(), 2);
-        ctrl(&mut picker, 'r', false);
-        assert!(picker.recent_only);
-        assert_eq!(labels(&picker), vec!["b.pcap"]);
-        ctrl(&mut picker, 'r', false);
-        assert_eq!(picker.hits.len(), 2);
+    fn space_picks_captures_only_and_moves_down() {
+        let (_keep, root) = tree();
+        let c = touch(&root, "c.pcap");
+        let a = root.join("a.pcap");
+        let mut picker = OpenPicker::new(root, &[]);
+        assert_eq!(cursor_label(&picker), "sub/");
+        press(&mut picker, KeyCode::Char(' '));
+        assert!(picker.picked.is_empty());
+        assert_eq!(cursor_label(&picker), "sub/");
+        press(&mut picker, KeyCode::Down);
+        press(&mut picker, KeyCode::Char(' '));
+        assert_eq!(picker.picked, std::slice::from_ref(&a));
+        assert_eq!(cursor_label(&picker), "c.pcap");
+        picker.key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            false,
+        );
+        assert_eq!(picker.picked, [a.clone(), c.clone()]);
+        press(&mut picker, KeyCode::Up);
+        press(&mut picker, KeyCode::Null);
+        assert_eq!(picker.picked, std::slice::from_ref(&c));
+        assert!(picker.is_picked(&c));
+        assert!(!picker.is_picked(&a));
     }
 
     #[test]
-    fn ctrl_o_walks_the_typed_folder_or_the_parent() {
+    fn picks_survive_moving_between_folders() {
+        let (_keep, root) = tree();
+        let mut picker = OpenPicker::new(root.clone(), &[]);
+        press(&mut picker, KeyCode::Down);
+        press(&mut picker, KeyCode::Char(' '));
+        press(&mut picker, KeyCode::Up);
+        press(&mut picker, KeyCode::Enter);
+        assert_eq!(cursor_label(&picker), "b.pcap");
+        press(&mut picker, KeyCode::Char(' '));
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            PickerOutcome::Open(vec![root.join("a.pcap"), root.join("sub/b.pcap")])
+        );
+    }
+
+    #[test]
+    fn ctrl_t_opens_in_a_new_tab() {
+        let (_keep, root) = tree();
+        let mut picker = OpenPicker::new(root.clone(), &[]);
+        assert_eq!(ctrl(&mut picker, 't', false), PickerOutcome::Stay);
+        assert_eq!(picker.dir, root.join("sub"));
+        assert_eq!(
+            ctrl(&mut picker, 't', false),
+            PickerOutcome::OpenInNewTab(vec![root.join("sub/b.pcap")])
+        );
+    }
+
+    #[test]
+    fn ctrl_r_lists_recent_and_left_or_ctrl_r_goes_back() {
+        let (_keep, root) = tree();
+        let recent = [root.join("sub/b.pcap"), root.join("a.pcap")];
+        let mut picker = OpenPicker::new(root.clone(), &recent);
+        picker.home = Some(root.clone());
+        ctrl(&mut picker, 'r', false);
+        assert_eq!(picker.view, View::Recent);
+        assert_eq!(labels(&picker), ["~/sub/b.pcap", "~/a.pcap"]);
+        assert_eq!(picker.cursor, 0);
+        type_str(&mut picker, "a.p");
+        assert_eq!(labels(&picker), ["~/a.pcap"]);
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            PickerOutcome::Open(vec![root.join("a.pcap")])
+        );
+        ctrl(&mut picker, 'r', false);
+        assert_eq!(picker.view, View::Folder);
+        assert_eq!(picker.dir, root);
+        assert_eq!(picker.query, "");
+        ctrl(&mut picker, 'r', false);
+        press(&mut picker, KeyCode::Left);
+        assert_eq!(picker.view, View::Folder);
+        assert_eq!(picker.dir, root);
+        ctrl(&mut picker, 'r', false);
+        press(&mut picker, KeyCode::Backspace);
+        assert_eq!(picker.view, View::Folder);
+        assert_eq!(picker.dir, root);
+    }
+
+    #[test]
+    fn a_dot_filter_shows_hidden_entries_but_not_the_parent_row() {
+        let (_keep, root) = tree();
+        touch(&root, ".hidden/x.pcap");
+        touch(&root, ".h.pcap");
+        let mut picker = OpenPicker::new(root, &[]);
+        assert_eq!(labels(&picker), ["..", "sub/", "a.pcap"]);
+        type_str(&mut picker, ".");
+        let shown = labels(&picker);
+        assert!(shown.contains(&".hidden/"), "{shown:?}");
+        assert!(shown.contains(&".h.pcap"), "{shown:?}");
+        assert!(!shown.contains(&".."), "{shown:?}");
+    }
+
+    #[test]
+    fn a_query_starting_with_slash_browses_that_folder() {
+        let (_keep, root) = tree();
+        let (_start, mut picker) = start_elsewhere();
+        type_str(&mut picker, &format!("{}/s", root.display()));
+        assert_eq!(picker.view, View::Path(root.clone()));
+        assert_eq!(labels(&picker), ["sub/"]);
+        assert_eq!(press(&mut picker, KeyCode::Enter), PickerOutcome::Stay);
+        assert_eq!(picker.dir, root.join("sub"));
+        assert_eq!(picker.view, View::Folder);
+        assert_eq!(picker.query, "");
+        assert_eq!(labels(&picker), ["..", "b.pcap"]);
+    }
+
+    #[test]
+    fn a_query_starting_with_tilde_browses_the_home_folder() {
+        let (_keep, root) = tree();
+        let (_start, mut picker) = start_elsewhere();
+        picker.home = Some(root.clone());
+        type_str(&mut picker, "~/s");
+        assert_eq!(labels(&picker), ["sub/"]);
+        press(&mut picker, KeyCode::Enter);
+        assert_eq!(picker.dir, root.join("sub"));
+    }
+
+    #[test]
+    fn a_query_with_a_slash_inside_is_only_a_filter() {
+        let (_keep, root) = tree();
+        let mut picker = OpenPicker::new(root, &[]);
+        type_str(&mut picker, "sub/");
+        assert_eq!(picker.view, View::Folder);
+        assert_eq!(labels(&picker), ["sub/"]);
+    }
+
+    #[test]
+    fn backspace_past_a_slash_lists_the_parent_folder() {
+        let (_keep, root) = tree();
+        let (_start, mut picker) = start_elsewhere();
+        type_str(&mut picker, &format!("{}/sub/", root.display()));
+        assert_eq!(picker.view, View::Path(root.join("sub")));
+        press(&mut picker, KeyCode::Backspace);
+        assert_eq!(picker.view, View::Path(root.clone()));
+        assert_eq!(labels(&picker), ["sub/"]);
+    }
+
+    #[test]
+    fn a_missing_typed_folder_shows_its_error() {
+        let (_start, mut picker) = start_elsewhere();
+        type_str(&mut picker, "/no/such/folder/x");
+        assert_eq!(picker.view, View::Path(PathBuf::from("/no/such/folder")));
+        assert!(picker.error.is_some());
+        assert!(picker.hits.is_empty());
+    }
+
+    fn completion_tree() -> (TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = normalise(dir.path());
-        touch(&root, "top.pcap");
+        touch(&root, "3rdparty-reg-dereg-merged.pcapng");
+        touch(&root, "3rdparty-reg-only.pcapng");
         touch(&root, "sub/inner.pcap");
-        let mut picker = OpenPicker::new(root.clone(), &[]);
-        type_str(&mut picker, "sub");
-        ctrl(&mut picker, 'o', false);
-        assert_eq!(picker.root, root.join("sub"));
-        assert_eq!(picker.query, "");
-        assert_eq!(labels(&picker), vec!["inner.pcap"]);
-        ctrl(&mut picker, 'o', false);
-        assert_eq!(picker.root, root);
-        assert_eq!(labels(&picker), vec!["sub/inner.pcap", "top.pcap"]);
+        (dir, root)
     }
 
     #[test]
-    fn ctrl_f_runs_fzf_only_when_installed() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        touch(root, "a.pcap");
-        touch(root, "b.pcap.gz");
-        let mut picker = OpenPicker::new(root.to_path_buf(), &[]);
+    fn tab_extends_to_the_common_prefix_then_takes_the_highlighted_name() {
+        let (_keep, root) = completion_tree();
+        let (_start, mut picker) = start_elsewhere();
+        type_str(&mut picker, &format!("{}/3rd", root.display()));
+        press(&mut picker, KeyCode::Tab);
+        assert_eq!(picker.query, format!("{}/3rdparty-reg-", root.display()));
+        press(&mut picker, KeyCode::Tab);
+        let highlighted = cursor_label(&picker).to_string();
+        assert_eq!(picker.query, format!("{}/{highlighted}", root.display()));
+        assert!(highlighted.starts_with("3rdparty-reg-"));
+        assert!(highlighted.ends_with(".pcapng"));
+    }
+
+    #[test]
+    fn tab_prefix_is_case_insensitive() {
+        let (_keep, root) = completion_tree();
+        let (_start, mut picker) = start_elsewhere();
+        type_str(&mut picker, &format!("{}/3RD", root.display()));
+        press(&mut picker, KeyCode::Tab);
+        assert_eq!(picker.query, format!("{}/3rdparty-reg-", root.display()));
+    }
+
+    #[test]
+    fn tab_on_a_folder_entry_lists_it() {
+        let (_keep, root) = completion_tree();
+        let (_start, mut picker) = start_elsewhere();
+        type_str(&mut picker, &format!("{}/su", root.display()));
+        press(&mut picker, KeyCode::Tab);
+        assert_eq!(picker.query, format!("{}/sub/", root.display()));
+        assert_eq!(picker.view, View::Path(root.join("sub")));
+        assert_eq!(labels(&picker), ["inner.pcap"]);
+    }
+
+    #[test]
+    fn tab_does_nothing_without_a_match_or_outside_a_typed_path() {
+        let (_keep, root) = completion_tree();
+        let (_start, mut picker) = start_elsewhere();
+        type_str(&mut picker, &format!("{}/zzz", root.display()));
+        let before = picker.clone();
+        press(&mut picker, KeyCode::Tab);
+        assert_eq!(picker, before);
+        let mut plain = OpenPicker::new(root, &[]);
+        type_str(&mut plain, "3rd");
+        let before = plain.clone();
+        press(&mut plain, KeyCode::Tab);
+        assert_eq!(plain, before);
+    }
+
+    #[test]
+    fn ctrl_f_offers_every_capture_below_this_folder_only_with_fzf() {
+        let (_keep, root) = tree();
+        let mut picker = OpenPicker::new(root, &[]);
         assert_eq!(ctrl(&mut picker, 'f', false), PickerOutcome::Stay);
         assert_eq!(
             ctrl(&mut picker, 'f', true),
-            PickerOutcome::RunFzf(vec!["a.pcap".to_string()])
+            PickerOutcome::RunFzf(vec!["a.pcap".to_string(), "sub/b.pcap".to_string()])
         );
     }
 
     #[test]
-    fn fzf_labels_become_the_selection() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        touch(root, "a.pcap");
-        touch(root, "b.pcap");
-        touch(root, "c.pcap");
-        let mut picker = OpenPicker::new(root.to_path_buf(), &[]);
-        type_str(&mut picker, "a");
-        let picked = vec!["c.pcap".to_string(), "b.pcap".to_string()];
-        assert_eq!(picker.select_labels(&picked), 2);
-        assert_eq!(picker.selected, vec![2, 1]);
+    fn fzf_labels_become_the_picks() {
+        let (_keep, root) = tree();
+        let mut picker = OpenPicker::new(root.clone(), &[]);
+        type_str(&mut picker, "zz");
+        let printed = ["sub/b.pcap", "a.pcap", "nope.pcap"].map(String::from);
+        assert_eq!(picker.select_labels(&printed), 2);
+        assert_eq!(
+            picker.picked,
+            [root.join("sub/b.pcap"), root.join("a.pcap")]
+        );
         assert_eq!(picker.query, "");
-        assert_eq!(picker.cursor, 2);
-        assert_eq!(picker.select_labels(&[]), 0);
-        assert_eq!(picker.selected, vec![2, 1]);
+        assert_eq!(picker.select_labels(&["nope.pcap".to_string()]), 0);
+        assert_eq!(picker.picked.len(), 2);
     }
 
     #[test]
-    fn ctrl_o_with_dot_dot_goes_up_without_dot_dot_in_labels() {
+    fn opening_reads_one_folder_and_never_walks() {
         let dir = tempfile::tempdir().unwrap();
         let root = normalise(dir.path());
         touch(&root, "top.pcap");
-        touch(&root, "sub/inner.pcap");
-        let mut picker = OpenPicker::new(root.join("sub"), &[]);
-        type_str(&mut picker, "../sub/..");
-        ctrl(&mut picker, 'o', false);
-        assert_eq!(picker.root, root);
-        assert_eq!(labels(&picker), vec!["sub/inner.pcap", "top.pcap"]);
-        assert!(picker.candidates.iter().all(|c| !c.label.contains("..")));
-    }
-
-    #[test]
-    fn lexical_normalise_folds_dots() {
-        assert_eq!(
-            lexical_normalise(Path::new("/a/b/../c/./d")),
-            PathBuf::from("/a/c/d")
-        );
-        assert_eq!(lexical_normalise(Path::new("/..")), PathBuf::from("/"));
-        assert_eq!(
-            normalise(Path::new("/no/such/x/../y")),
-            PathBuf::from("/no/such/y")
-        );
+        for i in 0..1000 {
+            touch(&root, &format!("deep/d{i}.pcap"));
+        }
+        let levels = ["d"; MAX_DEPTH + 2].join("/");
+        touch(&root, &format!("deep/{levels}/x.pcap"));
+        let picker = OpenPicker::new(root, &[]);
+        assert_eq!(labels(&picker), ["..", "deep/", "top.pcap"]);
+        assert_eq!(picker.entries.len(), 3);
     }
 
     #[test]
@@ -1178,10 +1203,6 @@ mod tests {
         let has_f = |fzf| picker_hints(fzf).iter().any(|h| h.key == "ctrl-f");
         assert!(has_f(true));
         assert!(!has_f(false));
-    }
-
-    fn render(app: &App) -> Buffer {
-        render_sized(app, 110, 20)
     }
 
     fn render_sized(app: &App, width: u16, height: u16) -> Buffer {
@@ -1212,70 +1233,6 @@ mod tests {
     }
 
     #[test]
-    fn render_shows_query_count_rows_and_key_lines() {
-        let data = tempfile::tempdir().unwrap();
-        let caps = tempfile::tempdir().unwrap();
-        touch(caps.path(), "beta/register.pcap");
-        touch(caps.path(), "alpha/invite.pcap");
-        touch(caps.path(), "old.pcap.gz");
-        let mut app = App::new(data.path().into(), caps.path().into());
-        let picker = app.open_picker.as_mut().unwrap();
-        pick(picker);
-        for c in "pcap".chars() {
-            picker.key(KeyEvent::from(KeyCode::Char(c)), false);
-        }
-        let buf = render(&app);
-        let all = text(&buf);
-        assert!(all.contains(TITLE), "{all}");
-        assert!(all.contains("pcap\u{258f}"), "{all}");
-        assert!(all.contains("3/3"), "{all}");
-        assert!(all.contains("\u{203a} \u{25cf} alpha/invite.pcap"), "{all}");
-        assert!(all.contains("old.pcap.gz  gzip, not supported"), "{all}");
-        assert!(all.contains(
-            "type to filter \u{b7} \u{2191}\u{2193} ctrl-n/p move \u{b7} tab complete \u{b7} ctrl-space pick"
-        ));
-        assert!(all.contains(
-            "enter open / go in / merge \u{b7} ctrl-t new tab \u{b7} ctrl-r recent only"
-        ));
-        assert!(all.contains("ctrl-o folder \u{b7} esc close"));
-        assert!(!all.contains("ctrl-f fzf"), "{all}");
-        assert!(all.contains("built-in fuzzy match, fzf syntax:"), "{all}");
-
-        let (x, y) = find(&buf, "\u{258f}");
-        assert_eq!(buf[(x, y)].fg, theme::CURSOR);
-        let (x, y) = find(&buf, "invite.pcap");
-        let p = &buf[(x + 7, y)];
-        assert_eq!(p.symbol(), "p");
-        assert_eq!(p.fg, theme::CURSOR);
-        assert!(p.modifier.contains(Modifier::BOLD));
-        let (x, y) = find(&buf, "old.pcap.gz");
-        assert_eq!(buf[(x, y)].fg, theme::MUTED);
-
-        app.fzf_available = true;
-        let all = text(&render(&app));
-        assert!(all.contains("ctrl-f fzf \u{b7} esc close"), "{all}");
-    }
-
-    #[test]
-    fn fits_80_columns_with_note_and_key_lines_whole() {
-        let data = tempfile::tempdir().unwrap();
-        let caps = tempfile::tempdir().unwrap();
-        touch(caps.path(), "a.pcap");
-        let mut app = App::new(data.path().into(), caps.path().into());
-        app.fzf_available = true;
-        let all = text(&render_sized(&app, 80, 24));
-        assert!(all.contains(NOTE[0]), "{all}");
-        assert!(all.contains(NOTE[1]), "{all}");
-        assert!(all.contains(
-            "type to filter \u{b7} \u{2191}\u{2193} ctrl-n/p move \u{b7} tab complete \u{b7} ctrl-space pick"
-        ));
-        assert!(all.contains(
-            "enter open / go in / merge \u{b7} ctrl-t new tab \u{b7} ctrl-r recent only"
-        ));
-        assert!(all.contains("ctrl-o folder \u{b7} ctrl-f fzf \u{b7} esc close"));
-    }
-
-    #[test]
     fn scrolling_up_does_not_pin_the_cursor_to_the_bottom() {
         let data = tempfile::tempdir().unwrap();
         let caps = tempfile::tempdir().unwrap();
@@ -1295,316 +1252,175 @@ mod tests {
         assert!(text(&render_sized(&app, 80, 20)).contains("f39.pcap"));
     }
 
-    /// A folder tree: `top.pcap`, `sub/inner.pcap`, `sub/deep/`, `zeta/`,
-    /// `alpha.pcap`, `.hidden/x.pcap`, `notes.txt`.
-    fn browse_tree() -> (tempfile::TempDir, PathBuf) {
+    /// An app whose open picker lists `dir`, with `recent` and fzf as given.
+    fn picker_app(dir: &Path, recent: &[PathBuf], fzf: bool) -> (TempDir, App) {
+        let data = tempfile::tempdir().unwrap();
+        let mut app = App::new(data.path().into(), dir.into());
+        app.open_picker = Some(OpenPicker::new(dir.into(), recent));
+        app.fzf_available = fzf;
+        (data, app)
+    }
+
+    fn picker_of(app: &mut App) -> &mut OpenPicker {
+        app.open_picker.as_mut().unwrap()
+    }
+
+    /// Sets the modified time of `path` to a fixed day of `year`.
+    fn set_modified(path: &Path, year: i32) {
+        let at = Local.with_ymd_and_hms(year, 11, 28, 14, 2, 0).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at.into())
+            .unwrap();
+    }
+
+    /// The text of the drawn row `y`.
+    fn row_text(buf: &Buffer, y: u16) -> String {
+        (0..buf.area.width)
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect()
+    }
+
+    /// The column where `needle` starts on row `y`.
+    fn x_in_row(buf: &Buffer, y: u16, needle: &str) -> usize {
+        let row = row_text(buf, y);
+        let byte = row
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} not in {row:?}"));
+        row[..byte].chars().count()
+    }
+
+    fn hint_texts(fzf: bool) -> Vec<String> {
+        picker_hints(fzf)
+            .iter()
+            .map(|h| format!("{} {}", h.key, h.action))
+            .collect()
+    }
+
+    /// A folder with a.pcap of 2000 bytes and the folder sub/.
+    fn sized_tree() -> (TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = normalise(dir.path());
-        touch(&root, "top.pcap");
-        touch(&root, "alpha.pcap");
-        touch(&root, "sub/inner.pcap");
-        touch(&root, "sub/deep/d.pcap");
-        touch(&root, "zeta/z.pcap");
-        touch(&root, ".hidden/x.pcap");
-        touch(&root, "notes.txt");
+        std::fs::write(root.join("a.pcap"), vec![0u8; 2000]).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
         (dir, root)
     }
 
-    fn start_elsewhere() -> OpenPicker {
-        let start = tempfile::tempdir().unwrap();
-        let root = normalise(start.path());
-        std::mem::forget(start);
-        OpenPicker::new(root, &[])
-    }
-
     #[test]
-    fn absolute_folder_lists_subfolders_first_then_captures() {
-        let (_keep, root) = browse_tree();
-        let mut picker = start_elsewhere();
-        type_str(&mut picker, &format!("{}/", root.display()));
-        assert_eq!(
-            labels(&picker),
-            vec!["sub/", "zeta/", "alpha.pcap", "top.pcap"]
+    fn render_shows_folder_filter_count_rows_and_two_key_lines() {
+        let (_keep, root) = sized_tree();
+        let (_data, mut app) = picker_app(&root, &[root.join("a.pcap")], true);
+        let buf = render_sized(&app, 104, 30);
+        let out = text(&buf);
+        assert!(out.contains("o \u{b7} Open capture"), "{out}");
+        assert!(!out.contains("fuzzy"), "{out}");
+        assert!(
+            out.contains(&tilde(&root, dirs::home_dir().as_deref())),
+            "{out}"
         );
-        assert!(picker.candidates[picker.hits[0].candidate].is_dir);
-        assert!(!picker.candidates[picker.hits[2].candidate].is_dir);
-    }
-
-    #[test]
-    fn text_after_the_last_slash_filters() {
-        let (_keep, root) = browse_tree();
-        let mut picker = start_elsewhere();
-        type_str(&mut picker, &format!("{}/to", root.display()));
-        assert_eq!(labels(&picker), vec!["top.pcap"]);
-        press(&mut picker, KeyCode::Backspace);
-        press(&mut picker, KeyCode::Backspace);
-        type_str(&mut picker, "su");
-        assert_eq!(labels(&picker), vec!["sub/"]);
-    }
-
-    #[test]
-    fn hidden_entries_show_only_for_a_dot_filter() {
-        let (_keep, root) = browse_tree();
-        let mut picker = start_elsewhere();
-        type_str(&mut picker, &format!("{}/", root.display()));
-        assert!(!labels(&picker).iter().any(|l| l.starts_with('.')));
-        type_str(&mut picker, ".h");
-        assert_eq!(labels(&picker), vec![".hidden/"]);
-    }
-
-    #[test]
-    fn enter_on_a_folder_descends_and_stays() {
-        let (_keep, root) = browse_tree();
-        let mut picker = start_elsewhere();
-        type_str(&mut picker, &format!("{}/su", root.display()));
-        assert_eq!(press(&mut picker, KeyCode::Enter), PickerOutcome::Stay);
-        assert_eq!(picker.query, format!("{}/sub/", root.display()));
-        assert_eq!(labels(&picker), vec!["deep/", "inner.pcap"]);
-        press(&mut picker, KeyCode::Down);
-        assert_eq!(
-            press(&mut picker, KeyCode::Enter),
-            PickerOutcome::Open(vec![root.join("sub/inner.pcap")])
-        );
-    }
-
-    #[test]
-    fn typing_a_slash_after_a_folder_name_goes_in() {
-        let (_keep, root) = browse_tree();
-        let mut picker = start_elsewhere();
-        type_str(&mut picker, &format!("{}/sub/", root.display()));
-        assert_eq!(labels(&picker), vec!["deep/", "inner.pcap"]);
-    }
-
-    #[test]
-    fn backspace_past_a_slash_goes_up() {
-        let (_keep, root) = browse_tree();
-        let mut picker = start_elsewhere();
-        type_str(&mut picker, &format!("{}/sub/", root.display()));
-        press(&mut picker, KeyCode::Backspace);
-        assert_eq!(picker.query, format!("{}/sub", root.display()));
-        assert_eq!(
-            labels(&picker),
-            vec!["sub/"],
-            "the parent is listed, filtered by sub"
-        );
-    }
-
-    #[test]
-    fn tilde_slash_expands_to_the_home_folder() {
-        let (_keep, root) = browse_tree();
-        let mut picker = start_elsewhere();
-        picker.home = Some(root.clone());
-        type_str(&mut picker, "~/s");
-        assert_eq!(labels(&picker), vec!["sub/"]);
-        assert_eq!(press(&mut picker, KeyCode::Enter), PickerOutcome::Stay);
-        assert_eq!(picker.query, "~/sub/");
-        assert_eq!(labels(&picker), vec!["deep/", "inner.pcap"]);
-    }
-
-    #[test]
-    fn relative_paths_resolve_against_the_picker_folder() {
-        let (_keep, root) = browse_tree();
-        let mut picker = OpenPicker::new(root.join("sub"), &[]);
-        type_str(&mut picker, "./");
-        assert_eq!(labels(&picker), vec!["deep/", "inner.pcap"]);
-        press(&mut picker, KeyCode::Backspace);
-        press(&mut picker, KeyCode::Backspace);
-        type_str(&mut picker, "../");
-        assert_eq!(
-            labels(&picker),
-            vec!["sub/", "zeta/", "alpha.pcap", "top.pcap"]
-        );
-    }
-
-    #[test]
-    fn a_missing_folder_shows_its_error_in_the_folder_line() {
-        let (_keep, root) = browse_tree();
-        let data = tempfile::tempdir().unwrap();
-        let mut app = App::new(data.path().into(), root.clone());
-        let picker = app.open_picker.as_mut().unwrap();
-        type_str(picker, &format!("{}/nope/", root.display()));
-        assert!(picker.hits.is_empty());
-        let all = text(&render(&app));
-        assert!(all.contains("cannot read"), "{all}");
-        assert!(all.contains("nope"), "{all}");
-    }
-
-    #[test]
-    fn a_plain_query_behaves_as_before() {
-        let (_keep, root) = browse_tree();
-        let mut picker = OpenPicker::new(root, &[]);
-        type_str(&mut picker, "inner");
-        assert_eq!(labels(&picker), vec!["sub/inner.pcap"]);
-        type_str(&mut picker, "/");
-        assert!(picker.browse.is_some());
-        for _ in 0..6 {
-            press(&mut picker, KeyCode::Backspace);
+        assert!(out.contains("filter: "), "{out}");
+        assert!(out.contains("sub/"), "{out}");
+        assert!(out.contains("1.9 KB"), "{out}");
+        assert!(out.contains("recent"), "{out}");
+        for hint in hint_texts(true) {
+            assert!(out.contains(&hint), "{hint:?} in {out}");
         }
-        assert!(picker.browse.is_none());
-        assert_eq!(picker.candidates.len(), 6);
+        let first = find(&buf, "type to filter").1;
+        assert_eq!(find(&buf, "tab complete").1, first + 1);
+        assert_eq!(find(&buf, "\u{2190} up").1, first);
+        press(picker_of(&mut app), KeyCode::End);
+        press(picker_of(&mut app), KeyCode::Char(' '));
+        let out = text(&render_sized(&app, 104, 30));
+        assert!(out.contains("\u{203a} \u{25cf} a.pcap"), "{out}");
+        type_str(picker_of(&mut app), "a");
+        let out = text(&render_sized(&app, 104, 30));
+        assert!(out.contains("1 / 2"), "{out}");
     }
 
     #[test]
-    fn ctrl_space_select_across_two_browsed_folders_then_enter_offers_merge() {
-        let (_keep, root) = browse_tree();
-        let mut picker = start_elsewhere();
-        type_str(&mut picker, &format!("{}/", root.display()));
-        press(&mut picker, KeyCode::Down);
-        press(&mut picker, KeyCode::Down);
-        pick(&mut picker);
-        assert_eq!(picker.selected.len(), 1);
-        type_str(&mut picker, "sub/");
-        press(&mut picker, KeyCode::Down);
-        pick(&mut picker);
-        assert_eq!(picker.selected.len(), 2);
-        let expected = vec![root.join("alpha.pcap"), root.join("sub/inner.pcap")];
-        assert_eq!(
-            press(&mut picker, KeyCode::Enter),
-            PickerOutcome::Open(expected.clone())
-        );
-        assert_eq!(
-            ctrl(&mut picker, 't', false),
-            PickerOutcome::OpenInNewTab(expected)
-        );
-    }
-
-    #[test]
-    fn gzip_files_in_a_browsed_folder_are_shown_but_not_opened() {
+    fn the_size_and_date_columns_line_up_on_every_row() {
         let dir = tempfile::tempdir().unwrap();
         let root = normalise(dir.path());
-        let gz = touch(&root, "a.pcap.gz");
-        let mut picker = start_elsewhere();
-        type_str(&mut picker, &format!("{}/", root.display()));
-        assert_eq!(labels(&picker), vec!["a.pcap.gz"]);
-        assert_eq!(
-            press(&mut picker, KeyCode::Enter),
-            PickerOutcome::Unsupported(gz)
-        );
+        let long = format!("{}.pcap", "l".repeat(115));
+        for name in ["a.pcap", long.as_str(), "c\u{7}d.pcap"] {
+            set_modified(&touch(&root, name), 2025);
+        }
+        let (_data, app) = picker_app(&root, &[], false);
+        let buf = render_sized(&app, 104, 30);
+        let out = text(&buf);
+        assert!(out.contains("c\u{fffd}d.pcap"), "{out}");
+        let dates: Vec<usize> = ["a.pcap", "lll", "c\u{fffd}d.pcap"]
+            .iter()
+            .map(|name| x_in_row(&buf, find(&buf, name).1, "Nov 28  2025"))
+            .collect();
+        assert_eq!(dates[0], dates[1], "{out}");
+        assert_eq!(dates[0], dates[2], "{out}");
+        let long_row = row_text(&buf, find(&buf, "lll").1);
+        assert!(long_row.contains("l\u{2026}"), "{long_row}");
     }
 
     #[test]
-    fn render_marks_folder_rows_with_a_slash_and_the_heading_color() {
-        let (_keep, root) = browse_tree();
-        let data = tempfile::tempdir().unwrap();
-        let mut app = App::new(data.path().into(), root.clone());
-        let picker = app.open_picker.as_mut().unwrap();
-        type_str(picker, &format!("{}/", root.display()));
-        let buf = render(&app);
-        let all = text(&buf);
-        assert!(all.contains(&format!("in {}", root.display())), "{all}");
-        let (x, y) = find(&buf, "zeta/");
-        assert_eq!(buf[(x, y)].fg, theme::HEADING);
-        let (x, y) = find(&buf, "top.pcap");
-        assert_ne!(buf[(x, y)].fg, theme::HEADING);
-        assert!(all.contains("enter open / go in"), "{all}");
+    fn the_picked_count_shows_next_to_the_hits() {
+        let (_keep, root) = tree();
+        touch(&root, "c.pcap");
+        let (_data, mut app) = picker_app(&root, &[], false);
+        let picker = picker_of(&mut app);
+        while cursor_label(picker) != "a.pcap" {
+            press(picker, KeyCode::Down);
+        }
+        press(picker, KeyCode::Char(' '));
+        press(picker, KeyCode::Char(' '));
+        let out = text(&render_sized(&app, 104, 30));
+        assert!(out.contains("3 / 3 \u{b7} 2 picked"), "{out}");
     }
 
-    /// A folder with two captures sharing the `3rdparty-reg-` prefix.
-    fn completion_tree() -> (tempfile::TempDir, PathBuf) {
+    #[test]
+    fn the_count_leaves_out_hidden_entries_until_a_dot_filter() {
         let dir = tempfile::tempdir().unwrap();
         let root = normalise(dir.path());
-        touch(&root, "3rdparty-reg-dereg-merged.pcapng");
-        touch(&root, "3rdparty-reg-only.pcapng");
-        (dir, root)
+        touch(&root, "a.pcap");
+        touch(&root, ".hidden.pcap");
+        touch(&root, ".git/x");
+        let (_data, mut app) = picker_app(&root, &[], false);
+        let out = text(&render_sized(&app, 104, 30));
+        assert!(out.contains("1 / 1"), "{out}");
+        type_str(picker_of(&mut app), ".");
+        let out = text(&render_sized(&app, 104, 30));
+        assert!(out.contains(".hidden.pcap"), "{out}");
+        assert!(out.contains("3 / 3"), "{out}");
     }
 
     #[test]
-    fn tab_extends_to_the_common_prefix_then_takes_the_highlighted_name() {
-        let (_keep, root) = completion_tree();
-        let mut picker = start_elsewhere();
-        type_str(&mut picker, &format!("{}/3rd", root.display()));
-        press(&mut picker, KeyCode::Tab);
-        assert_eq!(picker.query, format!("{}/3rdparty-reg-", root.display()));
-        press(&mut picker, KeyCode::Tab);
-        let highlighted = picker.cursor_candidate().unwrap().label.clone();
-        assert_eq!(picker.query, format!("{}/{highlighted}", root.display()));
-        assert!(highlighted.starts_with("3rdparty-reg-"));
-        assert!(highlighted.ends_with(".pcapng"));
+    fn an_unreadable_folder_shows_its_error_in_red() {
+        let (_data, app) = picker_app(Path::new("/no/such/folder"), &[], false);
+        let buf = render_sized(&app, 104, 30);
+        let (x, y) = find(&buf, "/no/such/folder: cannot read (");
+        assert_eq!(buf[(x, y)].fg, theme::ERROR);
     }
 
     #[test]
-    fn tab_on_a_folder_entry_goes_in_and_lists_it() {
-        let (_keep, root) = browse_tree();
-        let mut picker = start_elsewhere();
-        type_str(&mut picker, &format!("{}/su", root.display()));
-        press(&mut picker, KeyCode::Tab);
-        assert_eq!(picker.query, format!("{}/sub/", root.display()));
-        assert_eq!(labels(&picker), vec!["deep/", "inner.pcap"]);
-        assert_eq!(picker.browse.as_ref().unwrap().dir, root.join("sub"));
+    fn recent_view_says_recent_captures() {
+        let (_keep, root) = tree();
+        let (_data, mut app) = picker_app(&root, &[root.join("a.pcap")], false);
+        ctrl(picker_of(&mut app), 'r', false);
+        let out = text(&render_sized(&app, 104, 30));
+        assert!(out.contains("recent captures"), "{out}");
     }
 
     #[test]
-    fn tab_prefix_is_case_insensitive() {
-        let (_keep, root) = completion_tree();
-        let mut picker = start_elsewhere();
-        type_str(&mut picker, &format!("{}/3RD", root.display()));
-        press(&mut picker, KeyCode::Tab);
-        assert_eq!(picker.query, format!("{}/3rdparty-reg-", root.display()));
-    }
-
-    #[test]
-    fn tab_replaces_a_plain_query_with_the_highlighted_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = normalise(dir.path());
-        let target = touch(&root, "alpha/invite.pcap");
-        touch(&root, "beta/register.pcap");
-        let mut picker = OpenPicker::new(root, &[]);
-        type_str(&mut picker, "invite");
-        press(&mut picker, KeyCode::Tab);
-        assert_eq!(picker.query, target.display().to_string());
-        assert_eq!(picker.cursor_candidate().unwrap().path, target);
-    }
-
-    #[test]
-    fn tab_with_no_matches_does_nothing() {
-        let (_keep, root) = completion_tree();
-        let mut picker = start_elsewhere();
-        type_str(&mut picker, &format!("{}/zzz", root.display()));
-        let before = picker.clone();
-        press(&mut picker, KeyCode::Tab);
-        assert_eq!(picker, before);
-        let mut plain = start_elsewhere();
-        type_str(&mut plain, "qqqq");
-        let before = plain.clone();
-        press(&mut plain, KeyCode::Tab);
-        assert_eq!(plain, before);
-    }
-
-    #[test]
-    fn ctrl_space_in_both_encodings_picks_and_unpicks_then_enter_merges() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let a = touch(root, "a.pcap");
-        let b = touch(root, "b.pcap");
-        let mut picker = OpenPicker::new(root.to_path_buf(), &[]);
-        pick(&mut picker);
-        assert_eq!(picker.selected, vec![0]);
-        assert_eq!(picker.query, "");
-        picker.key(KeyEvent::from(KeyCode::Null), false);
-        assert_eq!(picker.selected, vec![0, 1]);
-        assert_eq!(picker.query, "");
-        assert_eq!(
-            press(&mut picker, KeyCode::Enter),
-            PickerOutcome::Open(vec![a, b])
-        );
-        press(&mut picker, KeyCode::Home);
-        pick(&mut picker);
-        assert_eq!(picker.selected, vec![1]);
-        picker.key(KeyEvent::new(KeyCode::Null, KeyModifiers::CONTROL), false);
-        assert!(picker.selected.is_empty());
-    }
-
-    #[test]
-    fn key_lines_show_tab_complete_and_ctrl_space_pick() {
+    fn fits_80_columns_with_both_key_lines_whole() {
+        let (_keep, root) = sized_tree();
         for fzf in [true, false] {
-            let keys = picker_hints(fzf);
-            assert!(keys
-                .iter()
-                .any(|h| h.key == "tab" && h.action == "complete"));
-            assert!(keys
-                .iter()
-                .any(|h| h.key == "ctrl-space" && h.action == "pick"));
-            assert!(!keys.iter().any(|h| h.action == "select"));
+            let (_data, app) = picker_app(&root, &[], fzf);
+            let buf = render_sized(&app, 80, 24);
+            let out = text(&buf);
+            for hint in hint_texts(fzf) {
+                assert!(out.contains(&hint), "{hint:?} in {out}");
+            }
+            let first = find(&buf, "type to filter").1;
+            assert_eq!(find(&buf, "esc close").1, first + 1, "{out}");
         }
     }
 }

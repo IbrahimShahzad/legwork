@@ -6,3 +6,7 @@ docs/superpowers/
 *.pcap
 *.pcapng
 *.cap
+*.pcap.*
+*.pcapng.*
+*.cap.*
+.idea/

@@ -13,7 +13,7 @@ use ratatui::Frame;
 
 use super::keys::MERGE_KEYS;
 use super::popup::{draw_key_line, frame_popup};
-use super::theme;
+use super::{clip, theme};
 use crate::app::{move_cursor, App};
 use crate::merge::{report, MergeOptions, MergeReport};
 use crate::model::{Decoded, HostNames, Message};
@@ -383,15 +383,6 @@ pub(super) fn column_width<'a>(
         .map(|t| t.chars().count())
         .fold(min, usize::max)
         .min(max)
-}
-
-/// Shortens `text` to `width` cells, ending in an ellipsis when cut.
-pub(super) fn clip(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(width.saturating_sub(1)).collect();
-    format!("{kept}\u{2026}")
 }
 
 /// A section heading.

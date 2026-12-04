@@ -16,7 +16,7 @@ use ratatui::Frame;
 
 use super::bars::{hint, Hint};
 use super::popup::draw_key_line;
-use super::theme;
+use super::{printable, theme};
 use crate::app::{App, CallRow, Shares};
 use crate::calls::Store;
 
@@ -114,6 +114,8 @@ fn visible_columns(width: u16) -> Vec<(Column, &'static str, u16)> {
 
 /// `text` cut or padded to exactly `width` cells; a cut text ends in `…`.
 fn fit(text: &str, width: usize) -> String {
+    let text = printable(text);
+    let text = text.as_ref();
     let count = text.chars().count();
     if count <= width {
         return format!("{text:<width$}");
@@ -133,6 +135,8 @@ fn key_value(key: &str) -> &str {
 
 /// The first `max` characters of `text`, ending in `…` when cut.
 fn shorten(text: &str, max: usize) -> String {
+    let text = printable(text);
+    let text = text.as_ref();
     let mut short: String = text.chars().take(max).collect();
     if text.chars().count() > max {
         short.push(ELLIPSIS);

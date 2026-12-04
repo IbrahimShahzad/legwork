@@ -8,9 +8,9 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use super::bars::{hint, Hint};
-use super::components::{clip, widest, window};
+use super::components::{widest, window};
 use super::popup::{draw_key_line, frame_popup};
-use super::theme;
+use super::{clip, theme};
 use crate::app::{move_cursor, App};
 
 /// Title of the popup.

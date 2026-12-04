@@ -2,9 +2,12 @@
 
 Terminal viewer for SIP and Diameter call flows in pcap files.
 
+![legwork showing a call flow](docs/demo.gif)
+
 ## What it does
 
 - Opens pcap and pcapng files.
+- Opens gzip and zstd compressed captures directly.
 - Lists every SIP call and Diameter session.
 - Draws a call as a ladder diagram.
 - Reads SIP over UDP, TCP and SCTP.
@@ -27,10 +30,10 @@ brew install IbrahimShahzad/tap/legwork
 Or build it yourself. Needs Rust.
 
 ```
-cargo install --path .
+cargo install --locked --path .
 ```
 
-Install fzf to search files with ctrl-f in the open picker. Optional.
+Install fzf to search every folder below with ctrl-f in the open picker. Optional.
 
 ## Use
 
@@ -39,6 +42,8 @@ Start it in the folder with your captures:
 ```
 cd ~/captures
 legwork
+legwork call.pcap
+legwork --version
 ```
 
 - `o` opens a capture.

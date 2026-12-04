@@ -16,7 +16,7 @@ use ratatui::Frame;
 
 use super::bars::{hint, Hint};
 use super::popup::{draw_key_line, frame_popup};
-use super::theme;
+use super::{clip, theme};
 use crate::app::{move_cursor, App, Flow, Screen};
 use crate::export::copy::{self as text, Side};
 use crate::export::diff_text::{self, Format};
@@ -579,15 +579,6 @@ fn diff_formats() -> CopyGroup {
             ),
         ],
     }
-}
-
-/// Shortens `text` to `width` cells, ending in an ellipsis when cut.
-fn clip(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(width.saturating_sub(1)).collect();
-    format!("{kept}{ELLIPSIS}")
 }
 
 /// One item line: cursor glyph, amber key, what it copies padded to

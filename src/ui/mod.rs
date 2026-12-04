@@ -9,6 +9,7 @@ pub(crate) mod diff;
 pub mod export;
 pub mod filter;
 pub mod flow;
+pub mod folder;
 pub mod greeting;
 pub mod keys;
 pub mod lanes;
@@ -21,6 +22,8 @@ pub mod open_picker;
 mod popup;
 mod settings;
 pub mod theme;
+
+use std::borrow::Cow;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -40,6 +43,8 @@ const ELISION: &str = "..";
 /// only in the port stay distinct. Any other label, such as an alias, is
 /// cut from the end.
 pub(crate) fn fit_endpoint(label: &str, width: usize) -> String {
+    let label = printable(label);
+    let label = label.as_ref();
     let count = label.chars().count();
     if count <= width {
         return label.to_string();
@@ -95,14 +100,47 @@ pub fn draw(frame: &mut Frame, app: &App) {
     strip_control_characters(frame.buffer_mut());
 }
 
-/// Shown in a cell whose text was only control characters.
-const CONTROL_MARK: &str = "\u{fffd}";
+/// Stands in for a control character in capture text, and fills a cell
+/// whose text was only control characters.
+const CONTROL_MARK: char = char::REPLACEMENT_CHARACTER;
+
+/// `text` with each control character shown as `CONTROL_MARK`. ratatui
+/// leaves control characters out when it draws text but still counts each
+/// one as a cell, so capture text laid out in columns must pass through
+/// here first, or the rest of its row moves left.
+pub(crate) fn printable(text: &str) -> Cow<'_, str> {
+    if !text.contains(char::is_control) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.chars().map(printable_char).collect())
+}
+
+/// `c`, or `CONTROL_MARK` when it is a control character.
+pub(crate) fn printable_char(c: char) -> char {
+    match c.is_control() {
+        true => CONTROL_MARK,
+        false => c,
+    }
+}
+
+/// `text` made printable and shortened to `width` cells, ending in an
+/// ellipsis when cut.
+pub(crate) fn clip(text: &str, width: usize) -> String {
+    let text = printable(text);
+    if text.chars().count() <= width {
+        return text.into_owned();
+    }
+    let kept: String = text.chars().take(width.saturating_sub(1)).collect();
+    format!("{kept}\u{2026}")
+}
 
 /// Takes control characters out of every cell of `buf`, so that text from
 /// a capture (a Call-ID, a reason phrase, a DNS name) cannot send escape
-/// sequences to the terminal. ratatui keeps a zero-width character such as
-/// ESC in the cell before it, and draws a lone one as a cell of its own;
-/// that cell shows `CONTROL_MARK` so the odd byte stays visible.
+/// sequences to the terminal. ratatui already drops them from the text of
+/// spans, lines and paragraphs, but a cell set with `Cell::set_symbol`
+/// keeps them, and in a debug build a lone one makes ratatui panic when
+/// the frame is flushed. A cell left with only control characters shows
+/// `CONTROL_MARK`.
 fn strip_control_characters(buf: &mut Buffer) {
     for cell in &mut buf.content {
         if !cell.symbol().contains(char::is_control) {
@@ -110,7 +148,7 @@ fn strip_control_characters(buf: &mut Buffer) {
         }
         let kept: String = cell.symbol().chars().filter(|c| !c.is_control()).collect();
         if kept.is_empty() {
-            cell.set_symbol(CONTROL_MARK);
+            cell.set_char(CONTROL_MARK);
         } else {
             cell.set_symbol(&kept);
         }
@@ -224,15 +262,15 @@ mod tests {
         buf[(2, 0)].set_symbol("b");
         strip_control_characters(&mut buf);
         assert_eq!(buf[(0, 0)].symbol(), "a");
-        assert_eq!(buf[(1, 0)].symbol(), CONTROL_MARK);
+        assert_eq!(buf[(1, 0)].symbol(), CONTROL_MARK.to_string());
         assert_eq!(buf[(2, 0)].symbol(), "b");
     }
 
     /// A capture is untrusted: escape sequences in a Call-ID or a reason
     /// phrase must not reach the terminal from the Call List or the Flow.
-    #[test]
-    fn capture_text_cannot_send_escape_sequences_to_the_terminal() {
-        let env = Env::new();
+    /// Opens a capture whose Call-ID and reason phrase carry escape
+    /// sequences and a bell.
+    fn app_with_control_characters(env: &Env) -> App {
         let path = env.caps.path().join("call.pcap");
         let call_id = "c\u{1b}]0;title\u{7}1@host";
         let busy = format!(
@@ -251,6 +289,13 @@ mod tests {
         std::fs::write(&path, pcap_bytes(1, &packets)).unwrap();
         let mut app = env.app();
         app.open_capture(&path).unwrap();
+        app
+    }
+
+    #[test]
+    fn capture_text_cannot_send_escape_sequences_to_the_terminal() {
+        let env = Env::new();
+        let mut app = app_with_control_characters(&env);
         let list = render_sized(&app, 160, 30);
         assert_no_control_characters(&list, "call list");
         assert!(
@@ -261,6 +306,72 @@ mod tests {
         assert_eq!(app.screen(), Screen::Flow);
         let flow = render_sized(&app, 160, 30);
         assert_no_control_characters(&flow, "flow");
+    }
+
+    #[test]
+    fn printable_marks_each_control_character_and_keeps_the_rest() {
+        assert!(matches!(printable("abc"), Cow::Borrowed("abc")));
+        assert_eq!(printable(""), "");
+        assert_eq!(
+            printable("a\u{1b}[2J\tb\u{7f}"),
+            "a\u{fffd}[2J\u{fffd}b\u{fffd}"
+        );
+        assert_eq!(
+            printable("\u{65e5}\u{672c}\r\n"),
+            "\u{65e5}\u{672c}\u{fffd}\u{fffd}"
+        );
+    }
+
+    #[test]
+    fn clip_keeps_one_cell_per_control_character() {
+        assert_eq!(clip("ab\u{7}cd", 5), "ab\u{fffd}cd");
+        assert_eq!(clip("ab\u{7}cd", 4), "ab\u{fffd}\u{2026}");
+        assert_eq!(clip("", 3), "");
+        assert_eq!(clip("abc", 3), "abc");
+    }
+
+    /// The cell column where `needle` starts in `row`.
+    fn column_of(row: &str, needle: &str) -> usize {
+        let byte = row
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} in {row:?}"));
+        row[..byte].chars().count()
+    }
+
+    /// The cell columns of every lane glyph in `row`.
+    fn lane_columns(row: &str) -> Vec<usize> {
+        row.chars()
+            .enumerate()
+            .filter(|&(_, c)| c == '\u{2502}')
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    #[test]
+    fn control_characters_in_capture_text_keep_columns_in_place() {
+        let env = Env::new();
+        let mut app = app_with_control_characters(&env);
+        let list = lines(&render_sized(&app, 160, 30));
+        let header = list.iter().find(|l| l.contains("Kind")).unwrap();
+        let call = list.iter().find(|l| l.contains("INVITE")).unwrap();
+        assert_eq!(
+            column_of(call, "INVITE"),
+            column_of(header, "Kind"),
+            "{call}"
+        );
+        assert_eq!(column_of(call, "486"), column_of(header, "State"), "{call}");
+        assert_eq!(call.matches(CONTROL_MARK).count(), 3, "{call}");
+
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        let flow = lines(&render_sized(&app, 160, 30));
+        let invite = flow.iter().find(|l| l.contains("01:00:01.000")).unwrap();
+        let busy = flow.iter().find(|l| l.contains("01:00:01.500")).unwrap();
+        assert_eq!(
+            lane_columns(busy),
+            lane_columns(invite),
+            "\n{invite}\n{busy}"
+        );
+        assert_eq!(busy.matches(CONTROL_MARK).count(), 1, "{busy}");
     }
 
     #[test]
@@ -301,9 +412,11 @@ mod tests {
         let app = env.app();
         let out = text(&app);
         assert!(out.contains("legwork"));
-        assert!(out.contains("o \u{b7} Open capture (fuzzy)"), "{out}");
+        assert!(out.contains("o \u{b7} Open capture"), "{out}");
+        assert!(!out.contains("fuzzy"), "{out}");
         assert!(out.contains("trace.pcap"));
-        assert!(out.contains("sub/inner.pcapng"));
+        assert!(out.contains("sub/"));
+        assert!(!out.contains("inner.pcapng"));
     }
 
     #[test]

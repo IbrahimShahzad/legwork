@@ -17,3 +17,4 @@ hosting = "github"
 tap = "IbrahimShahzad/homebrew-tap"
 # Publish jobs to run in CI
 publish-jobs = ["homebrew"]
+allow-dirty = ["ci"]

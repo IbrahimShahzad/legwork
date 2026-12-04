@@ -12,7 +12,7 @@ use ratatui::Frame;
 
 use super::bars::{hint, Hint};
 use super::popup::{draw_key_line, frame_popup};
-use super::theme;
+use super::{printable, theme};
 use crate::app::{move_cursor, App};
 use crate::filter::{MessageFilter, DIAMETER_GROUPS, SIP_METHODS};
 use crate::model::{Message, Payload};
@@ -682,7 +682,7 @@ fn row_line(form: &FilterForm, row: &Row, cursor: Option<&Entry>, width: usize) 
     let text = format!(
         "{pointer}{indent}{fold}{} {}",
         form.mark(entry).glyph(),
-        form.label(entry)
+        printable(&form.label(entry))
     );
     let count_text = count.to_string();
     let used = text.chars().count() + count_text.len();

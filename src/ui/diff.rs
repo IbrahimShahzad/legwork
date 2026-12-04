@@ -5,7 +5,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::Frame;
 
-use super::theme;
+use super::{printable, theme};
 use crate::app::{App, DiffSide};
 use crate::diff::inline::{self, Segment};
 use crate::diff::{DiffRow, Status};
@@ -27,8 +27,9 @@ const NO_VALUE: &str = "-";
 
 /// Shortens `text` to at most `width` characters, never splitting a character.
 fn fit(text: &str, width: usize) -> String {
+    let text = printable(text);
     if text.chars().count() <= width {
-        return text.to_string();
+        return text.into_owned();
     }
     let keep = width.saturating_sub(3);
     let mut out: String = text.chars().take(keep).collect();

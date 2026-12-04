@@ -453,9 +453,9 @@ mod tests {
         let mut app = many_calls(&env);
         type_str(&mut app, "o");
         ctrl(&mut app, 'n');
-        assert_eq!(app.open_picker.as_ref().unwrap().cursor, 1);
+        assert_eq!(app.open_picker.as_ref().unwrap().cursor, 2);
         ctrl(&mut app, 'p');
-        assert_eq!(app.open_picker.as_ref().unwrap().cursor, 0);
+        assert_eq!(app.open_picker.as_ref().unwrap().cursor, 1);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use ratatui::Frame;
 
 use super::bars::{hint, Hint};
 use super::popup::{draw_key_line, frame_popup};
-use super::theme;
+use super::{clip, theme};
 use crate::app::{lane_rank, move_cursor, App};
 use crate::filter::{ComponentFilter, Mode, Others};
 
@@ -417,15 +417,6 @@ fn rows(n: usize) -> u16 {
 /// The widest of `texts` in cells, at least `min`.
 pub(super) fn widest<'a>(texts: impl Iterator<Item = &'a str>, min: usize) -> usize {
     texts.map(|t| t.chars().count()).fold(min, usize::max)
-}
-
-/// Shortens `text` to `width` cells, ending in an ellipsis when cut.
-pub(super) fn clip(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(width.saturating_sub(1)).collect();
-    format!("{kept}\u{2026}")
 }
 
 /// The first and last row of the lane list to draw so the cursor shows in

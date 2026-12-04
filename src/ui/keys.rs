@@ -17,17 +17,17 @@ const GO_TO_TAB: Hint = hint("g1-9", "go to tab");
 const CLOSE_TAB: Hint = hint("ctrl-w", "close tab");
 
 /// The Open picker popup when fzf is installed, shown as its key lines.
-/// Typed characters, `?`, `q` and `T` included, go to the query, so a new
-/// tab is `ctrl-t`.
+/// Typed characters, `?`, `q` and `T` included, go to the filter, so a new
+/// tab is `ctrl-t`. Space picks, so a filter has no spaces.
 pub const OPEN_PICKER_KEYS: &[Hint] = &[
     hint("type", "to filter"),
     TEXT_MOVE,
+    hint("enter/\u{2192}", "open / go in"),
+    hint("\u{2190}", "up"),
+    hint("space", "pick"),
     hint("tab", "complete"),
-    hint("ctrl-space", "pick"),
-    hint("enter", "open / go in / merge"),
     hint("ctrl-t", "new tab"),
-    hint("ctrl-r", "recent only"),
-    hint("ctrl-o", "folder"),
+    hint("ctrl-r", "recent"),
     hint("ctrl-f", "fzf"),
     hint("esc", "close"),
 ];
@@ -36,12 +36,12 @@ pub const OPEN_PICKER_KEYS: &[Hint] = &[
 pub const OPEN_PICKER_KEYS_NO_FZF: &[Hint] = &[
     hint("type", "to filter"),
     TEXT_MOVE,
+    hint("enter/\u{2192}", "open / go in"),
+    hint("\u{2190}", "up"),
+    hint("space", "pick"),
     hint("tab", "complete"),
-    hint("ctrl-space", "pick"),
-    hint("enter", "open / go in / merge"),
     hint("ctrl-t", "new tab"),
-    hint("ctrl-r", "recent only"),
-    hint("ctrl-o", "folder"),
+    hint("ctrl-r", "recent"),
     hint("esc", "close"),
 ];
 
@@ -296,11 +296,12 @@ mod tests {
     fn open_picker_lists_its_keys_and_ctrl_f_only_with_fzf() {
         for keys in [OPEN_PICKER_KEYS, OPEN_PICKER_KEYS_NO_FZF] {
             for (key, action) in [
+                ("enter/\u{2192}", "open / go in"),
+                ("\u{2190}", "up"),
+                ("space", "pick"),
                 ("tab", "complete"),
-                ("ctrl-space", "pick"),
-                ("enter", "open / go in / merge"),
-                ("ctrl-r", "recent only"),
-                ("ctrl-o", "folder"),
+                ("ctrl-t", "new tab"),
+                ("ctrl-r", "recent"),
                 ("esc", "close"),
             ] {
                 assert!(
@@ -308,6 +309,7 @@ mod tests {
                     "{key}"
                 );
             }
+            assert!(!keys.iter().any(|h| h.key == "ctrl-o"));
         }
         assert!(OPEN_PICKER_KEYS.iter().any(|h| h.key == "ctrl-f"));
         assert!(!OPEN_PICKER_KEYS_NO_FZF.iter().any(|h| h.key == "ctrl-f"));

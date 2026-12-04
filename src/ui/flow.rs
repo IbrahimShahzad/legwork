@@ -8,8 +8,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
-use super::fit_endpoint;
 use super::theme;
+use super::{fit_endpoint, printable_char};
 use crate::annotations::{Highlight, RowDecor};
 use crate::app::{App, ArrowStyle, Flow, FlowRow};
 use crate::calls::Store;
@@ -183,7 +183,10 @@ fn put_text(cells: &mut Canvas, start: usize, end: usize, text: &str, style: Sty
         if at >= end || at >= cells.len() {
             break;
         }
-        cells[at] = Cell { ch, style };
+        cells[at] = Cell {
+            ch: printable_char(ch),
+            style,
+        };
     }
 }
 

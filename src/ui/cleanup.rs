@@ -14,12 +14,12 @@ use ratatui::Frame;
 use super::flow::RETRANSMISSION_MARK;
 use super::keys::CLEANUP_KEYS;
 use super::merge::{
-    clip, clock_time, column_width, grouped, heading_line, note_line, offset_text, pointer,
-    row_style, toggle_line, BORDER_CELLS, COLUMN_GAP, DUPLICATES_HEADING, INPUT_CURSOR,
-    KEY_LINE_ROWS, MAX_CAPTURE_WIDTH, MAX_HOST_WIDTH, NO_CURSOR, NO_TIME, RESULT_HEADING,
+    clock_time, column_width, grouped, heading_line, note_line, offset_text, pointer, row_style,
+    toggle_line, BORDER_CELLS, COLUMN_GAP, DUPLICATES_HEADING, INPUT_CURSOR, KEY_LINE_ROWS,
+    MAX_CAPTURE_WIDTH, MAX_HOST_WIDTH, NO_CURSOR, NO_TIME, RESULT_HEADING,
 };
 use super::popup::{draw_key_line, frame_popup};
-use super::theme;
+use super::{clip, theme};
 use crate::app::{move_cursor, App};
 use crate::merge::{report_refs, split_capture_refs, MergeOptions, MergeReport};
 use crate::model::{HostNames, Message};

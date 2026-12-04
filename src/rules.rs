@@ -818,6 +818,33 @@ mod tests {
         ))
     }
 
+    /// The ACME example of docs/call-id-rules.md, as written there: the
+    /// incoming leg derives the id the outgoing leg carries.
+    #[test]
+    fn the_documented_example_ties_both_legs() {
+        let json = r#"{
+          "rules": [
+            {
+              "name": "acme",
+              "match": "^ACME-(?P<id>[A-Z2-7]{16})-[a-z0-9]+$",
+              "derive": {
+                "parts": ["call_id", "from_tag"],
+                "separator": "\u0000",
+                "hash": "sha256",
+                "bytes": 10,
+                "encoding": "base32"
+              }
+            }
+          ]
+        }"#;
+        let set = RuleSet::parse(json.as_bytes()).unwrap();
+        let incoming = invite("Call-ID: call1@ue\r\nFrom: <sip:x@y>;tag=t1\r\n");
+        let outgoing = invite("Call-ID: ACME-YFBD4HMB4JSXHWMD-x7k2\r\nFrom: <sip:x@y>;tag=r9\r\n");
+        let id = "acme:YFBD4HMB4JSXHWMD".to_string();
+        assert!(set.ids(&incoming).contains(&id), "{:?}", set.ids(&incoming));
+        assert!(set.ids(&outgoing).contains(&id), "{:?}", set.ids(&outgoing));
+    }
+
     fn standard() -> Message {
         invite("Call-ID: a\r\nFrom: <sip:x@y>;tag=b\r\nTo: <sip:z@y>;tag=c\r\n")
     }
